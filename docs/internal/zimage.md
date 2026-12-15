@@ -626,7 +626,30 @@ that layout for int64 input; astropy 8 converts the image to 32-bit
 astropy 8.0.3).  Open question
 noticed in passing: when the BYTEPIX card is ABSENT rustfits
 defaults it to `ZBITPIX/8`, whereas cfitsio defaults
-`rice_bytepix` to 4 regardless of ZBITPIX.
+`rice_bytepix` to 4 regardless of ZBITPIX.  The standard agrees
+with cfitsio (Table 37: default 4).
+
+*TODO (low priority): RICE_1 BYTEPIX=8, read and write.*  FITS 4.0
+Table 37 permits `BYTEPIX` 1, 2, 4 or 8, so this is a legal layout
+we don't support, not an undefined one.  Worth adding if it doesn't
+increase complexity much, and only with the encoder and decoder
+together, so round-trip tests can exercise both.  To work out:
+
+- The fast decoder (`decode_rice_int_u32buf`) tracks pixels and
+  diffs as 32-bit values, and a 64-bit raw diff leaves no headroom
+  in its u64 bit buffer for refills.  That is why 8-byte pixels had
+  a separate slow path (commit `97cfbc1`).  Look for a way to share
+  the code (a wider buffer, or two-part reads for raw diffs) without
+  slowing the 1/2/4-byte path.
+- The standard gives no FSBITS / FSMAX for 8 bytes.  The removed
+  decoder used 6 / 53; where those came from isn't recorded, and
+  they were never checked against another implementation.
+- cfitsio 4.6.4 can't decode such files, so `compress=Rice1()` on i8
+  data would write images that fitsio users can't read.  Decide
+  whether that needs an explicit opt-in.
+
+The removed decoder is in git history: `git show
+9b5a046^:src/zimage/rice.rs`.
 
 *Tests.*  `tests/test_image_compressed_write_gzip.py` (GZIP_1),
 `tests/test_image_compressed_write_gzip2.py` (GZIP_2), and

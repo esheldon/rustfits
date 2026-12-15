@@ -265,6 +265,8 @@ doc-map files.
 - `max_size`-style padded read of variable columns (deferred by request).
 - `TDISPn` read/write (informational).
 - `mask_null=True` on compressed tables (`NotImplementedError`).
+- RICE_1 with 8-byte pixels (`BYTEPIX=8`), read or write; see Open
+  TODOs.  `ZBITPIX=64` + `BYTEPIX=4` images do read.
 - `.Z` / `.zip` codecs, `stdin://` / `stdout://`, `shmem://`,
   `root://` / `gsiftp://`.
 - cfitsio extended filename syntax beyond driver prefixes.
@@ -273,9 +275,6 @@ doc-map files.
 - P/Q columns with repeat > 1 (the FITS standard allows only 0 or 1).
 - Random groups.
 - PLIO_1 + unsigned-int trick; HCOMPRESS_1 with a zero-length axis.
-- RICE_1 with 8-byte pixels (`BYTEPIX=8`), read or write: no tool
-  produces it.  64-bit images as `ZBITPIX=64` + `BYTEPIX=4` (what
-  astropy 7 writes; astropy 8 converts to 32-bit) do read.
 - Compressed / VLA / `X` / subarray / complex columns on ASCII tables.
 - fsspec-backed storage (GIL / file-mutex lock inversion).
 
@@ -396,6 +395,10 @@ collection.
 - **Mid-write atomicity** — header rewrite and tail shift are in-place;
   a mid-write failure taints rather than rolling back.  A
   temp-file-and-rename rewrite is not implemented.
+- **RICE_1 with 8-byte pixels** — low priority.  The FITS standard
+  permits `BYTEPIX=8`.  Worth doing only if read AND write land
+  together without much added complexity.  Constraints:
+  `docs/internal/zimage.md`, "TODO (low priority): RICE_1 BYTEPIX=8".
 - **Ranged-remote follow-ups** (adaptive readahead, retries, on-disk
   block cache) — don't build without a real ask.
 
