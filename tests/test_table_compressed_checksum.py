@@ -495,7 +495,9 @@ def test_funpack_verifies_zdatasum():
     written ZDATASUM matches what cfitsio computes for the
     decompressed file.
     """
-    import fitsio  # used to read DATASUM after funpack
+    # fitsio reads DATASUM after funpack.  Skip (not fail) where the
+    # funpack CLI exists but the fitsio module doesn't, e.g. Windows.
+    fitsio = pytest.importorskip("fitsio")
 
     with tempfile.TemporaryDirectory() as td:
         fname = os.path.join(td, "t.fits")

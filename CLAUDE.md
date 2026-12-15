@@ -285,7 +285,8 @@ Three sets of dependencies, three install commands, one build tool:
   numpy.  No Rust here.
 - **Dev + test deps**:
   `conda install --file conda-test-requirements.txt` — pytest, fitsio,
-  astropy, ruff, aioftp.  Add `pytest-cov` for local coverage.
+  astropy, ruff, aioftp, cfitsio (for the `fpack` / `funpack` tools).
+  Add `pytest-cov` for local coverage.
 - **Rust toolchain**: rustup (NOT conda), locally and in CI.  Don't add
   `rust` to `conda-requirements.txt` — conda's rust packaging interacts
   badly with PyO3 linking.

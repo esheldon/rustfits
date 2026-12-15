@@ -321,6 +321,19 @@ jobs:
           pytest --cov=rustfits --cov-report=xml
           cargo llvm-cov report --lcov --output-path rust-coverage.lcov
 
+      # Keep the raw reports as a downloadable artifact so per-file
+      # coverage can be inspected (`gh run download`) without going
+      # through codecov or doing an instrumented build locally.
+      - name: Upload coverage reports as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-reports
+          path: |
+            rust-coverage.lcov
+            coverage.xml
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload coverage to codecov
         uses: codecov/codecov-action@v5
         with:
