@@ -273,6 +273,9 @@ doc-map files.
 - P/Q columns with repeat > 1 (the FITS standard allows only 0 or 1).
 - Random groups.
 - PLIO_1 + unsigned-int trick; HCOMPRESS_1 with a zero-length axis.
+- RICE_1 with 8-byte pixels (`BYTEPIX=8`), read or write: no tool
+  produces it.  64-bit images as `ZBITPIX=64` + `BYTEPIX=4` (what
+  astropy 7 writes; astropy 8 converts to 32-bit) do read.
 - Compressed / VLA / `X` / subarray / complex columns on ASCII tables.
 - fsspec-backed storage (GIL / file-mutex lock inversion).
 

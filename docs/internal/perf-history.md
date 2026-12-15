@@ -95,6 +95,11 @@ useful headroom for refills.  Byte-exact tested by the existing
 RICE round-trip suite (all algorithms × all dtypes × encoder
 cross-check with fitsio).
 
+*Update 2026-12:* the BYTEPIX=8 slow path (`decode_rice_slow_i64`
+and the generic `BitReader`) was removed.  No tool writes 8-byte
+RICE streams, so there was nothing to verify it against; BYTEPIX=8
+is now rejected on read as well as write.
+
 **Write/encode benchmarks (2026-05-29).**  The write side
 (`perf-compressed-image-write-healsparse.py` for 1-D GZIP_2,
 `perf-compressed-image-write-des.py` for 2-D RICE+dither2) completes
