@@ -151,5 +151,6 @@ the FITS ecosystem disagrees and rustfits picks one side.
   points at ``compress=Gzip2(...)`` instead.  A RICE stream
   with 8-byte pixels (``BYTEPIX=8``) has no reference
   implementation anywhere, so rustfits refuses to read one too.
-  The 64-bit RICE images astropy writes are a different layout
-  (``ZBITPIX=64`` with ``BYTEPIX=4``) and read normally.
+  A 64-bit image holding a 4-byte RICE stream (``ZBITPIX=64``
+  with ``BYTEPIX=4``, which astropy 7 writes for int64 input) is a
+  different layout and reads normally.

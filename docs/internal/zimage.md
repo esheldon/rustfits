@@ -615,10 +615,15 @@ completeness" when the fast 32-bit-buffer decoder replaced the
 generic one.  It was removed: cfitsio's `ricecomp.c` has no 8-byte
 encoder OR decoder, so no stream existed to verify it against, and
 no test ever reached it.  `rice_params(8)` now returns a
-`ValueError`.  The realistic 64-bit case is unaffected — astropy
-writes `ZBITPIX=64` with `BYTEPIX=4`, decoded by the fast path's
-`I64Out` widening; pinned by
-`tests/test_image_compressed_read_rice_64bit.py`.  Open question
+`ValueError`.  The realistic 64-bit case is unaffected: a 64-bit
+image holding a 4-byte stream (`ZBITPIX=64` + `BYTEPIX=4`) is
+decoded by the fast path's `I64Out` widening.  astropy 7.x writes
+that layout for int64 input; astropy 8 converts the image to 32-bit
+(`ZBITPIX=32`) with a warning — which is why
+`tests/test_image_compressed_read_rice_64bit.py` builds the
+64-bit layout by patching a card instead of relying on astropy
+(the first version of that test did, and failed in CI on
+astropy 8.0.3).  Open question
 noticed in passing: when the BYTEPIX card is ABSENT rustfits
 defaults it to `ZBITPIX/8`, whereas cfitsio defaults
 `rice_bytepix` to 4 regardless of ZBITPIX.

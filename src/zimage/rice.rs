@@ -28,8 +28,9 @@
 //
 // BYTEPIX=8 is not supported in either direction.  cfitsio has no
 // 8-byte RICE encoder or decoder (ricecomp.c stops at `int`), fitsio
-// refuses the write, and astropy encodes 64-bit images as 4-byte
-// RICE (ZBITPIX=64, BYTEPIX=4 — handled below).  rustfits carried a
+// refuses the write, and astropy always emits a 4-byte stream for
+// int64 input (7.x: ZBITPIX=64 + BYTEPIX=4, widened on read — handled
+// below; 8.x: converts the image to 32-bit).  rustfits carried a
 // speculative 8-byte decoder until 2026-12; it was removed because
 // no tool could produce a stream to verify it against.
 
@@ -46,7 +47,7 @@ fn rice_params(bytepix: u32) -> PyResult<(u32, u32, u32)> {
             "unsupported RICE BYTEPIX 8: RICE_1 is defined for 1-, 2- \
              and 4-byte pixels only, and no FITS writer (cfitsio, \
              fitsio, astropy) produces 8-byte RICE streams.  A 64-bit \
-             image compressed with RICE normally has ZBITPIX=64 with \
+             image that does carry a RICE stream has ZBITPIX=64 with \
              BYTEPIX=4."
         )),
         _ => Err(PyValueError::new_err(format!(
