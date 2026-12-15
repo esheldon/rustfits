@@ -236,6 +236,160 @@ def test_write_overflow_raises_on_integer_too_wide():
 
 
 # ---------------------------------------------------------------------------
+# F (fixed-point) format — only reachable via formats=, since the
+# auto-pick for float input is E15.7 / D25.17
+# ---------------------------------------------------------------------------
+
+
+def test_write_f_format_round_trip():
+    """
+    Write through an F12.4 column; verify same-handle + post-reopen.
+    """
+    dtype = np.dtype([("x", "f8")])
+    data = np.array(
+        [(3.14159,), (-2.5,), (0.0,), (12345.6789,)],
+        dtype=dtype,
+    )
+    # What survives 4 decimals of fixed-point text.
+    expected = [3.1416, -2.5, 0.0, 12345.6789]
+
+    def check(hdu):
+        arr = hdu.read()
+        # F with d <= 7 reads back as f4.
+        assert arr.dtype["x"] == np.dtype("f4")
+        np.testing.assert_allclose(arr["x"], expected, rtol=1e-6)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        with rustfits.FITS(fname, "w+") as f:
+            f.create_ascii_table_hdu(
+                dtype,
+                nrows=len(data),
+                formats={"x": "F12.4"},
+            )
+            f[1].write(data)
+            assert f[1].header["TFORM1"] == "F12.4"
+            check(f[1])
+        with rustfits.FITS(fname) as f:
+            check(f[1])
+
+
+def test_write_f_format_on_disk_text():
+    """
+    The stored text is right-justified with exactly d decimals,
+    rounded (not truncated) to that many places.
+    """
+    dtype = np.dtype([("x", "f8")])
+    data = np.array([(3.14159,), (-2.5,), (0.0,)], dtype=dtype)
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = _open_write(
+            os.path.join(tmp, "t.fits"),
+            dtype,
+            data,
+            formats={"x": "F12.4"},
+        )
+        with open(fname, "rb") as fobj:
+            raw = fobj.read()
+    # One 12-byte field per row, rows contiguous (NAXIS1 == 12).
+    rows = b"      3.1416" + b"     -2.5000" + b"      0.0000"
+    assert rows in raw
+
+
+def test_write_f_format_many_decimals_reads_f8():
+    """F with d > 7 reads back as f8 and keeps the extra digits."""
+    dtype = np.dtype([("x", "f8")])
+    data = np.array([(1.2345678901,), (-0.0000000123,)], dtype=dtype)
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = _open_write(
+            os.path.join(tmp, "t.fits"),
+            dtype,
+            data,
+            formats={"x": "F20.10"},
+        )
+        with rustfits.FITS(fname) as f:
+            arr = f[1].read()
+            assert arr.dtype["x"] == np.dtype("f8")
+            np.testing.assert_allclose(
+                arr["x"],
+                [1.2345678901, -0.0000000123],
+                rtol=0,
+                atol=1e-12,
+            )
+
+
+def test_write_f_format_f4_input():
+    """f4 input is accepted for an F column."""
+    dtype = np.dtype([("x", "f4")])
+    data = np.array([(1.5,), (-0.25,)], dtype=dtype)
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = _open_write(
+            os.path.join(tmp, "t.fits"),
+            dtype,
+            data,
+            formats={"x": "F8.2"},
+        )
+        with rustfits.FITS(fname) as f:
+            np.testing.assert_array_equal(f[1].read()["x"], [1.5, -0.25])
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_write_f_format_non_finite_raises(bad):
+    """F has no text form for NaN/Inf; the write must raise."""
+    dtype = np.dtype([("x", "f8")])
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        with rustfits.FITS(fname, "w+") as f:
+            f.create_ascii_table_hdu(
+                dtype,
+                nrows=1,
+                formats={"x": "F12.4"},
+            )
+            with pytest.raises(ValueError, match="F format cannot"):
+                f[1].write(np.array([(bad,)], dtype=dtype))
+
+
+def test_write_f_format_too_wide_raises():
+    """A value whose fixed-point text exceeds the width raises."""
+    dtype = np.dtype([("x", "f8")])
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        with rustfits.FITS(fname, "w+") as f:
+            f.create_ascii_table_hdu(
+                dtype,
+                nrows=1,
+                formats={"x": "F6.2"},
+            )
+            # "12345.68" is 8 chars; the field is 6.
+            with pytest.raises(ValueError, match="F-formatted value"):
+                f[1].write(np.array([(12345.678,)], dtype=dtype))
+
+
+def test_astropy_reads_f_format_column():
+    """astropy parses the F column rustfits wrote."""
+    astropy_fits = pytest.importorskip("astropy.io.fits")
+    dtype = np.dtype([("id", "i8"), ("flux", "f8")])
+    data = np.zeros(3, dtype=dtype)
+    data["id"] = [1, 2, 3]
+    data["flux"] = [0.5, -1.25, 1234.5678]
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = _open_write(
+            os.path.join(tmp, "t.fits"),
+            dtype,
+            data,
+            formats={"flux": "F12.4"},
+        )
+        with astropy_fits.open(fname) as hdul:
+            assert hdul[1].header["TFORM2"] == "F12.4"
+            t = hdul[1].data
+            np.testing.assert_allclose(
+                t["flux"],
+                [0.5, -1.25, 1234.5678],
+                rtol=0,
+                atol=1e-9,
+            )
+
+
+# ---------------------------------------------------------------------------
 # extend alias + zero-row write
 # ---------------------------------------------------------------------------
 
