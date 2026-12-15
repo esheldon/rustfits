@@ -239,10 +239,17 @@ jobs:
           cache-environment: false
           init-shell: bash
 
+      # `python=3.12` is restated here on purpose.  conda-requirements.txt
+      # only says `python >=3.8`, and with nothing else in this small env
+      # holding Python back, the install is free to upgrade it to the
+      # newest release — which then pairs with a pip too old to import
+      # under it, so the pip step below crashes.  (Hit 2026-12 when
+      # conda-forge's Python 3.15 appeared.)
       - name: Install conda deps + sphinx
         shell: bash -el {0}
         run: |
           micromamba install -y -c conda-forge \
+            python=3.12 \
             --file conda-requirements.txt
           pip install -r docs/requirements.txt
 
@@ -287,10 +294,14 @@ jobs:
           cache-environment: true
           init-shell: bash
 
+      # `python=3.12` restated so the install can't upgrade Python past
+      # the env's version — see the docs job's install step for the
+      # failure this prevents.
       - name: Install conda deps + pytest-cov
         shell: bash -el {0}
         run: |
           micromamba install -y -c conda-forge \
+            python=3.12 \
             --file conda-requirements.txt \
             --file conda-test-requirements.txt \
             pytest-cov

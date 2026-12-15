@@ -109,7 +109,12 @@ jobs:
 
   macos:
     name: macos wheel (universal2, py${{ matrix.python-version }})
-    runs-on: macos-14
+    # macos-latest (arm64), not a pinned image: GitHub retires old
+    # macOS images, and a pinned label then fails every wheel job at
+    # startup ("configuration ... is not supported").  The runner's OS
+    # version doesn't set the wheel's minimum macOS — that comes from
+    # the Rust targets' default deployment targets.
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
