@@ -620,14 +620,22 @@ image holding a 4-byte stream (`ZBITPIX=64` + `BYTEPIX=4`) is
 decoded by the fast path's `I64Out` widening.  astropy 7.x writes
 that layout for int64 input; astropy 8 converts the image to 32-bit
 (`ZBITPIX=32`) with a warning — which is why
-`tests/test_image_compressed_read_rice_64bit.py` builds the
+`tests/test_image_compressed_rice_bytepix.py` builds the
 64-bit layout by patching a card instead of relying on astropy
 (the first version of that test did, and failed in CI on
-astropy 8.0.3).  Open question
-noticed in passing: when the BYTEPIX card is ABSENT rustfits
-defaults it to `ZBITPIX/8`, whereas cfitsio defaults
-`rice_bytepix` to 4 regardless of ZBITPIX.  The standard agrees
-with cfitsio (Table 37: default 4).
+astropy 8.0.3).
+
+*RICE_1 stream width vs pixel width (2026-12).*  `BYTEPIX` is the
+width of the RICE stream and need not equal `ZBITPIX/8`.  Two rules:
+
+- An absent BYTEPIX card means 4, whatever ZBITPIX is (Table 37;
+  cfitsio does the same).  rustfits used to assume `ZBITPIX/8`,
+  which returned wrong pixels for 8- and 16-bit images.
+- The write paths (`write`, `extend`, `__setitem__`) encode at the
+  pixel width, so `check_rice_bytepix_writable` refuses when the two
+  differ.  Without it an in-place edit left tiles no reader could
+  decode.  Supporting the edit would mean converting each tile to
+  the stream width, with a range check for 64-bit data.
 
 *TODO (low priority): RICE_1 BYTEPIX=8, read and write.*  FITS 4.0
 Table 37 permits `BYTEPIX` 1, 2, 4 or 8, so this is a legal layout

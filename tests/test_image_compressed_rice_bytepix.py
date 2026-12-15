@@ -1,15 +1,15 @@
 """
-RICE_1 and 64-bit integer images.
+RICE_1 images whose stream width differs from the pixel width.
 
-RICE_1 is defined for 1-, 2- and 4-byte pixels only.  A 64-bit image
-can still carry a RICE stream: ZBITPIX=64 with BYTEPIX=4, each value
-encoded as a 32-bit integer and widened on read.  astropy 7.x writes
-that layout for int64 input (astropy 8 instead converts the image to
-32-bit, ZBITPIX=32, with a warning).  Both must read correctly.
+BYTEPIX is the width of the RICE stream and need not equal ZBITPIX/8.
+astropy 7.x writes int64 input as ZBITPIX=64 with BYTEPIX=4 (astropy
+8 instead converts the image to 32-bit, with a warning).  When the
+BYTEPIX card is absent the FITS standard fixes the width at 4.  These
+layouts must read correctly; writing into them is refused, because
+the write paths encode at the pixel width.
 
-An 8-byte RICE stream (BYTEPIX=8) is a different thing: no FITS
-writer produces one and there is no reference decoder, so rustfits
-refuses it on read as well as on write.
+BYTEPIX=8 is permitted by the standard but rustfits doesn't support
+it, on read or write.
 """
 
 import os
@@ -140,6 +140,85 @@ def test_read_bytepix_8_rice_rejected():
                 f[1].read()
             with pytest.raises(ValueError, match="RICE BYTEPIX 8"):
                 f[1][0:2, 0:2]
+
+
+def _write_4byte_stream(fname, zbitpix, drop_card):
+    """
+    Write an image with ZBITPIX=`zbitpix` holding a 4-byte RICE
+    stream, optionally without the BYTEPIX card.  Returns the data.
+    """
+    img = (np.arange(1200, dtype="i4") % 100).reshape(40, 30)
+    n = _write_i4_rice(fname, img)
+    if zbitpix != 32:
+        _patch_int_card(fname, "ZBITPIX", 32, zbitpix)
+    if drop_card:
+        with open(fname, "rb") as fobj:
+            raw = bytearray(fobj.read())
+        for key in (f"ZNAME{n}", f"ZVAL{n}"):
+            start = key.ljust(8).encode() + b"= "
+            assert raw.count(start) == 1
+            i = raw.index(start)
+            raw[i : i + 80] = b"COMMENT removed".ljust(80)
+        with open(fname, "wb") as fobj:
+            fobj.write(raw)
+    return img
+
+
+@pytest.mark.parametrize("zbitpix", [8, 16, 32, 64])
+def test_read_absent_bytepix_defaults_to_4(zbitpix):
+    """With no BYTEPIX card the stream is 4 bytes wide."""
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        img = _write_4byte_stream(fname, zbitpix, drop_card=True)
+        with rustfits.FITS(fname) as f:
+            assert "BYTEPIX" not in _rice_params(f[1])
+            got = f[1].read()
+            assert got.dtype.itemsize == zbitpix // 8
+            np.testing.assert_array_equal(got, img)
+            np.testing.assert_array_equal(f[1][5:17, 3:11], img[5:17, 3:11])
+
+
+@pytest.mark.parametrize("drop_card", [False, True])
+@pytest.mark.parametrize("zbitpix", [8, 16, 64])
+def test_write_into_mismatched_bytepix_refused(zbitpix, drop_card):
+    """
+    write / extend / __setitem__ refuse when the stream and pixel
+    widths differ, and leave the file exactly as it was.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        img = _write_4byte_stream(fname, zbitpix, drop_card)
+        with open(fname, "rb") as fobj:
+            before = fobj.read()
+        with rustfits.FITS(fname, "r+") as f:
+            hdu = f[1]
+            data = img.astype(hdu.dtype)
+            with pytest.raises(NotImplementedError, match="BYTEPIX"):
+                hdu[3:5, 2:9] = data[3:5, 2:9]
+            with pytest.raises(NotImplementedError, match="BYTEPIX"):
+                hdu.extend(data)
+            with pytest.raises(NotImplementedError, match="BYTEPIX"):
+                hdu.write(data)
+            # Refused up front, so the handle is still usable.
+            np.testing.assert_array_equal(hdu.read(), img)
+        with open(fname, "rb") as fobj:
+            assert fobj.read() == before
+
+
+def test_setitem_absent_bytepix_32bit():
+    """
+    A 32-bit image without the card is the matching case (4 == 4), so
+    in-place edits still work.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        img = _write_4byte_stream(fname, 32, drop_card=True)
+        img[3:5, 2:9] = 7
+        with rustfits.FITS(fname, "r+") as f:
+            f[1][3:5, 2:9] = img[3:5, 2:9]
+            np.testing.assert_array_equal(f[1].read(), img)
+        with rustfits.FITS(fname) as f:
+            np.testing.assert_array_equal(f[1].read(), img)
 
 
 def test_write_i8_rice_still_rejected():
