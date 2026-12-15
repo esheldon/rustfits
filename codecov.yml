@@ -28,3 +28,9 @@ coverage:
     project:
       default:
         threshold: 1%
+        # Report the result but never mark the check failed.  The
+        # comparison base can be far behind main when codecov has no
+        # report for recent commits, which charges months of drift to
+        # one unrelated PR (hit 2026-12: -2.12% on a docs-only PR,
+        # measured against a June commit).
+        informational: true

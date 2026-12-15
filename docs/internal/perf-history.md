@@ -8,7 +8,7 @@ entry carries the one-paragraph summary + a pointer here.*
 
 Reading a 1.49-billion-pixel f8 GZIP_2 ZIMAGE file (~12 GB;
 per-user fixture, not committed — see "Performance / large
-fixture files" under "Build / dev workflow" for how to obtain or
+fixture files" in `dev-reference.md` for how to obtain or
 synthesize an equivalent) in chunks via `f[1][lo:hi]` slicing.
 
 **The `perf/` benchmark suite.**  Standalone scripts under `perf/`
@@ -392,3 +392,74 @@ plus the header-meta cache:
   LRU tile cache — sequential reads wouldn't get the same
   cache amplification.
 
+
+
+## Performance summary (headline numbers)
+
+*Moved from `CLAUDE.md` (2026-12) when that file was trimmed.*
+
+
+rustfits is **as fast or faster than fitsio on every benchmark
+in `perf/`** (release-mode; vs fitsio, which is the Python
+wrapper around cfitsio).  Headline wins:
+
+| Path | Speedup vs fitsio |
+|---|---|
+| GZIP_2 1-D compressed read (big chunks) | 3.2× faster |
+| GZIP_2 1-D compressed read (small chunks) | 40× faster |
+| GZIP_2 encode (matched cfitsio level 1) | 2.32× faster |
+| RICE decode (2-D, post-rewrite) | 1.11–1.94× faster |
+| Uncompressed image read (post byteswap fix) | 1.0–2.4× faster |
+| Uncompressed image write (post byteswap fix) | 1.40× faster |
+| Uncompressed table read (post chunked VLA reader) | 1.23–2.56× faster |
+| Uncompressed table write | 2.60× faster |
+| Uncompressed table append (fixed, vs fitsio append) | 2.7–3.1× faster |
+| Uncompressed table append (VLA, vs fitsio append) | **200–210× faster** (fitsio per-call HDU close/reopen) |
+| Image extend (peak RSS) | up to 16× less RAM than write-once |
+| Table append (VLA, peak RSS) | 1.3× less RAM than write-once |
+| 2-D image extend, uncompressed (vs fitsio extend) | ~2× faster, ~5× less RAM than write-once |
+| 2-D image extend, GZIP_2 multi-tile chunks | 1.5× write-once, 1.8× less RAM |
+| 2-D compressed image `extending()` context (sub-tile chunks) | **18× faster** than unbuffered extend (22.3× → 1.26× write-once); 1.7× less RAM than write-once |
+| ZTABLE `appending()` context (sub-tile chunks, realistic streaming) | **45× faster** than unbuffered append at C=1% of ZTILELEN (48.9× → 1.07× write-once); flattens the chunk-size curve to ≤1.07× at every chunk size |
+| All three repack flavors (1 GB heap, post streaming rewrite) | **bounded ~50 MB RSS** at any heap size for ZTABLE / ZIMAGE / BINTABLE-VLA.  Pre-rewrite: 1 GB BINTABLE-VLA heap → 1.05 GB / 451 ms → **50 MB / 94 ms** (21× less RAM, 4.8× faster); 1 GB ZIMAGE heap → 1.79 GB / 819 ms → **50 MB / 190 ms** (36× less RAM, 4.3× faster) |
+| ZTABLE streaming append (`create(nrows=0)` + `append`, post ZTILELEN-bug fix) | **61× faster** at chunk = ZTILELEN; now matches write_once within 2% |
+
+ZTABLE (compressed BINTABLE) is a rustfits self-comparison —
+fitsio's Python API can't decompress it.
+
+**Bench suite.**  Scripts under `perf/` (run directly, NOT
+pytest tests — the `perf-` filename prefix keeps them out of
+collection).  Shared methodology in `perf/_harness.py` (see
+[[feedback_perf_test_methodology]]): release build required;
+fresh open per timed iter; warmup primes FS cache; fresh FILE
+per write iter; median of 5.  `perf-all.py` is the runner;
+results land in `docs/tutorial/performance.rst` via the
+auto-generated `_perf_tables.rst`.
+
+**Key reusable lessons** (each documented in detail in the
+deep doc):
+- `OPENBLAS_NUM_THREADS=1` (+ MKL/OMP/NUMEXPR) — without it,
+  numpy's idle worker threads dominate every flamegraph.
+- Debug builds read ~7× slower than release — always
+  `maturin develop --release` before profiling.
+- Fresh FILE per write iter (not just fresh handle) — kernel
+  page-cache penalty on same-file overwrite was masking real
+  perf.
+- 1 MiB chunks for any streaming I/O ([[feedback_chunk_size_convention]]).
+
+**Open perf work** lives in the "Performance TODO" section
+below.  As of 2026-06-01 only two items remain open, both
+deferred pending a real workload: TODO #2 (lazy file open;
+shelved after a bench survey found no smoking gun on local
+SSD / HDD / GPFS), TODO #9 (remote read perf benching;
+network IO dominates so the comparison is likely
+uninteresting).  Everything else is shipped.
+
+**For the full optimization narrative — every fix
+commit-by-commit, every debugging gotcha, the RICE decode
+rewrite's three-fix sequence, the header-derived metadata
+cache phase history, the methodology pitfalls (warm-vs-cold
+file cache, OpenBLAS threads, debug-vs-release), the per-
+algorithm encode/decode wins, and the 12 GB GPFS fixture
+recipe — see
+[docs/internal/perf-history.md](perf-history.md).**

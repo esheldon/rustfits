@@ -1275,3 +1275,72 @@ DATASUM (anchors the synthetic-heap walk), ZDATASUM card
 corruption detected, and funpack-decompresses VLA file →
 DATASUM matches ZDATASUM (strongest interop check).
 
+
+
+## Status summary + non-finite-float fix (issue #19)
+
+*Moved from `CLAUDE.md` (2026-12) when that file was trimmed.*
+
+
+ZIMAGE-format tile-compressed images are stored on disk as a
+BINTABLE with `ZIMAGE=T` plus Z-prefixed shape cards.  The user-
+facing API mirrors `ImageHDU` (the class subclasses `ImageHDU`
+so `isinstance(hdu, ImageHDU)` holds); internally the reader
+walks tiles and decodes them.
+
+**Status: feature-complete for typical workloads.**  All five
+algorithms (RICE_1, GZIP_1/2, HCOMPRESS_1, PLIO_1) supported on
+read AND write, including integer + unsigned-int-trick +
+unquantized-float + quantized-float dtypes.  `extend(data)` +
+`__setitem__` shipped for every dtype/algorithm combination
+(PLIO_1 + unsigned-trick is the one rejected combo because the
+reverse XOR produces negatives PLIO can't represent).  Custom
+zlib levels via `Gzip1(level=)` / `Gzip2(level=)`.  Quantized-
+float mutation reuses each tile's existing per-tile
+bscale/bzero/dither seed so unchanged pixels round-trip
+bit-exactly (no compounding loss).  BLANK / ZBLANK + MaskedArray
+input on both compressed and uncompressed paths.
+`add_checksum` / `verify_checksum` (ZHECKSUM / ZDATASUM over the
+equivalent uncompressed-image bytes).
+
+Code: `src/hdu_image_compressed/` (pyclass + per-responsibility
+files: `hdu.rs`, `meta.rs`, `read.rs`, `write.rs`, `repack.rs`,
+`checksum.rs`) and `src/zimage/` (algorithm-specific
+encoders/decoders: `gzip.rs`, `rice.rs`, `hcompress.rs`,
+`plio.rs`, `quantize.rs`, `tile_io.rs`).  Detection in
+`fits.rs::parse_hdus_from_file`: a BINTABLE with `ZIMAGE=T`
+routes to `CompressedImageHDU`.  Header detection helper:
+`header_has_zimage`.
+
+**For the full phase-by-phase implementation history (Phases
+1–10c), design decisions, algorithm-specific notes (cfitsio
+port details, byte-exact verification strategy, lossless-
+fallback convention, HCOMPRESS axis convention, PLIO TFORM
+mechanics, quantized-float dither stream, etc.), open
+follow-ups, and the Python-side API + structured `compress=` /
+`quantize=` config object design, see
+[docs/internal/zimage.md](zimage.md).**
+
+**Non-finite floats in lossy-quantized tiles (issue #19,
+fixed 2026-06-01).**  A float-image cell containing `+Inf` or
+`-Inf` previously poisoned the per-tile `bscale` (NaN was
+already fine), making every cell in the SAME tile decode to a
+bzero-midpoint constant on read and corrupting non-Inf
+neighbors.  The fix folds non-finite detection into the
+existing null-check seam: when the caller passes `Some(NaN)`
+as the null sentinel (the only path the compressed-image
+writer uses), `is_null_f32`/`is_null_f64` now return true for
+any non-finite value (`!v.is_finite()`).  The noise estimator
+skips them naturally (its `is_valid` lambda goes through the
+same helper), the per-pixel quantize loop pushes
+`NULL_VALUE_I32` for them, and the dequantizer decodes that as
+NaN.  Zero allocation (no scratch tile copy) and ~6 lines of
+Rust in `src/zimage/quantize.rs`.  Callers passing a non-NaN
+sentinel keep the strict `==` match (no implicit Inf scrubbing
+for explicit-sentinel workflows).  Round-trip contract: a
+non-finite input cell decodes back as NaN; finite neighbors
+round-trip within the lossy tolerance.  Regression-pinned by
+the previously-xfail cases in
+`tests/test_image_compressed_float_edges.py
+::test_isolated_nonfinite_in_multi_tile_lossy` (now plain
+parametrize entries; full +Inf/-Inf × f4/f8 matrix passes).
