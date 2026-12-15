@@ -11,7 +11,7 @@ astronomical data format — from Python. The Python surface mirrors `fitsio`
 conventions: open a file with `FITS(path)`, index into HDUs with `fits[i]` or
 `fits["sci"]`, call `hdu.read()` for the data, and slice with `hdu[a:b, c:d]`.
 
-What's there today:
+A short list of features
 
 - **Images** — read, slice, write, in-place edits, append rows
   (`extend`), BSCALE/BZERO and BLANK/MaskedArray support,
@@ -112,8 +112,6 @@ pip install rustfits
 ```
 
 ## Building from source
-
-There's no PyPI or conda-forge release yet; install from source.
 
 The build needs:
 
