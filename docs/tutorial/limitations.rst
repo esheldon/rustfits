@@ -148,5 +148,8 @@ the FITS ecosystem disagrees and rustfits picks one side.
 * **i8 (``TLONGLONG``) RICE compression** — cfitsio's encoder
   doesn't support 64-bit RICE; fitsio refuses the write.
   rustfits rejects ``compress=Rice1()`` + i8 dtype upfront and
-  points at ``compress=Gzip2(...)`` instead.  Files we wrote
-  with i64 RICE would be unreadable everywhere except rustfits.
+  points at ``compress=Gzip2(...)`` instead.  A RICE stream
+  with 8-byte pixels (``BYTEPIX=8``) has no reference
+  implementation anywhere, so rustfits refuses to read one too.
+  The 64-bit RICE images astropy writes are a different layout
+  (``ZBITPIX=64`` with ``BYTEPIX=4``) and read normally.

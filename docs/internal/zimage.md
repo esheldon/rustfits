@@ -608,6 +608,21 @@ Gzip2 lands within ~5% of where i64 RICE would compress, and is
 universally readable.  The encoder itself also rejects bytepix=8
 as a defensive check.
 
+*RICE_1 BYTEPIX=8 also rejected on read (2026-12).*  The reader
+originally carried a speculative 8-byte decoder
+(`decode_rice_slow_i64` + a generic `BitReader`), kept "for
+completeness" when the fast 32-bit-buffer decoder replaced the
+generic one.  It was removed: cfitsio's `ricecomp.c` has no 8-byte
+encoder OR decoder, so no stream existed to verify it against, and
+no test ever reached it.  `rice_params(8)` now returns a
+`ValueError`.  The realistic 64-bit case is unaffected — astropy
+writes `ZBITPIX=64` with `BYTEPIX=4`, decoded by the fast path's
+`I64Out` widening; pinned by
+`tests/test_image_compressed_read_rice_64bit.py`.  Open question
+noticed in passing: when the BYTEPIX card is ABSENT rustfits
+defaults it to `ZBITPIX/8`, whereas cfitsio defaults
+`rice_bytepix` to 4 regardless of ZBITPIX.
+
 *Tests.*  `tests/test_image_compressed_write_gzip.py` (GZIP_1),
 `tests/test_image_compressed_write_gzip2.py` (GZIP_2), and
 `tests/test_image_compressed_write_rice.py` (RICE_1) —

@@ -25,7 +25,13 @@
 //      1    |   8  |   3    |   6
 //      2    |  16  |   4    |  14
 //      4    |  32  |   5    |  25
-//      8    |  64  |   6    |  53
+//
+// BYTEPIX=8 is not supported in either direction.  cfitsio has no
+// 8-byte RICE encoder or decoder (ricecomp.c stops at `int`), fitsio
+// refuses the write, and astropy encodes 64-bit images as 4-byte
+// RICE (ZBITPIX=64, BYTEPIX=4 — handled below).  rustfits carried a
+// speculative 8-byte decoder until 2026-12; it was removed because
+// no tool could produce a stream to verify it against.
 
 use pyo3::prelude::*;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
@@ -36,119 +42,26 @@ fn rice_params(bytepix: u32) -> PyResult<(u32, u32, u32)> {
         1 => Ok((8, 3, 6)),
         2 => Ok((16, 4, 14)),
         4 => Ok((32, 5, 25)),
-        8 => Ok((64, 6, 53)),
+        8 => Err(PyValueError::new_err(
+            "unsupported RICE BYTEPIX 8: RICE_1 is defined for 1-, 2- \
+             and 4-byte pixels only, and no FITS writer (cfitsio, \
+             fitsio, astropy) produces 8-byte RICE streams.  A 64-bit \
+             image compressed with RICE normally has ZBITPIX=64 with \
+             BYTEPIX=4."
+        )),
         _ => Err(PyValueError::new_err(format!(
-            "unsupported RICE BYTEPIX {} (must be 1, 2, 4, or 8)",
+            "unsupported RICE BYTEPIX {} (must be 1, 2, or 4)",
             bytepix
         ))),
     }
 }
 
-// MSB-first bit reader over a borrowed byte slice.
-struct BitReader<'a> {
-    data: &'a [u8],
-    byte_pos: usize,
-    bit_pos: u32, // 0..7 — next-bit-to-read position within current byte
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        BitReader { data, byte_pos: 0, bit_pos: 0 }
-    }
-
-    // Read up to 64 bits (MSB-first), return as u64.
-    fn read_bits(&mut self, n: u32) -> PyResult<u64> {
-        if n == 0 {
-            return Ok(0);
-        }
-        if n > 64 {
-            return Err(PyValueError::new_err(
-                "RICE BitReader: requested > 64 bits at once"
-            ));
-        }
-        let mut result: u64 = 0;
-        let mut remaining = n;
-        while remaining > 0 {
-            if self.byte_pos >= self.data.len() {
-                return Err(PyValueError::new_err(
-                    "RICE decode: unexpected end of compressed stream"
-                ));
-            }
-            let avail = 8 - self.bit_pos;
-            let take = remaining.min(avail);
-            let shift = avail - take;
-            let mask = if take == 32 {
-                u32::MAX
-            } else {
-                (1u32 << take) - 1
-            };
-            let bits = ((self.data[self.byte_pos] as u32 >> shift) & mask) as u64;
-            result = (result << take) | bits;
-            self.bit_pos += take;
-            if self.bit_pos == 8 {
-                self.byte_pos += 1;
-                self.bit_pos = 0;
-            }
-            remaining -= take;
-        }
-        Ok(result)
-    }
-
-    // Read a unary code: count of leading 0 bits before the first
-    // 1.  Returns the count of zeros; the terminating 1 bit is
-    // consumed.  Caps at 1024 to avoid spinning on corrupt input.
-    fn read_unary(&mut self) -> PyResult<u32> {
-        let mut count: u32 = 0;
-        loop {
-            let b = self.read_bits(1)?;
-            if b == 1 {
-                return Ok(count);
-            }
-            count += 1;
-            if count > 1024 {
-                return Err(PyValueError::new_err(
-                    "RICE decode: unary code exceeded 1024 zeros \
-                     (corrupt stream)"
-                ));
-            }
-        }
-    }
-}
-
-// Reverse the ZigZag encoding used by the FITS Rice variant:
-//   z = 0 → diff =  0
-//   z = 1 → diff = -1
-//   z = 2 → diff =  1
-//   z = 3 → diff = -2
-// In general: even z → diff = z/2; odd z → diff = -(z+1)/2.
-fn unzigzag(z: u64) -> i64 {
-    if z & 1 != 0 {
-        -(((z >> 1) + 1) as i64)
-    } else {
-        (z >> 1) as i64
-    }
-}
-
-// Sign-extend the low `nbits` bits of `val` to a 64-bit signed
-// integer.  Used for the seed pixel and for raw-encoded diffs.
-fn sign_extend(val: u64, nbits: u32) -> i64 {
-    if nbits == 0 {
-        return 0;
-    }
-    if nbits >= 64 {
-        return val as i64;
-    }
-    let shift = 64 - nbits;
-    ((val << shift) as i64) >> shift
-}
-
 // Decode one RICE_1-compressed tile to target-dtype bytes in
-// numpy native byte order.  Hot path (BYTEPIX in {1, 2, 4}) uses a
+// numpy native byte order.  BYTEPIX in {1, 2, 4}; uses a
 // cfitsio-shaped 32-bit bit buffer + u32::leading_zeros for unary
 // counting + direct index-write into a typed scratch.  BYTEPIX=8
-// (no canonical writer produces it; we accept it on read for
-// completeness) falls through to a slow general-purpose path
-// because the 64-bit raw diffs don't fit in a 32-bit bit buffer.
+// is rejected by `rice_params` (see the note at the top of the
+// file).
 //
 // `zbitpix` is the final output bit-depth (8/16/32/64); float
 // ZBITPIX is rejected upstream because the decompressor needs the
@@ -169,11 +82,6 @@ pub(crate) fn decode_rice(
         ));
     }
     let (bbits, fsbits, fsmax) = rice_params(bytepix)?;
-    if bytepix == 8 {
-        return decode_rice_slow_i64(
-            compressed, n_pixels, bbits, fsbits, fsmax, blocksize, zbitpix,
-        );
-    }
     // Allocate the target byte buffer up-front and decode straight
     // into it.  Dispatching on ZBITPIX once at the outer layer lets
     // the compiler monomorphize the inner loop's per-pixel store to
@@ -456,67 +364,9 @@ fn refill(buf: &mut u64, nbits: &mut u32, c: &[u8], pos: &mut usize) {
     }
 }
 
-// Slow path retained for BYTEPIX=8: 64-bit diffs don't fit in a
-// 32-bit bit buffer.  Uses the generic BitReader.  Rarely exercised
-// in practice — neither cfitsio nor fitsio nor astropy produce
-// BYTEPIX=8 RICE files (rustfits's encoder also rejects it).
-fn decode_rice_slow_i64(
-    compressed: &[u8],
-    n_pixels: usize,
-    bbits: u32,
-    fsbits: u32,
-    fsmax: u32,
-    blocksize: u32,
-    zbitpix: i32,
-) -> PyResult<Vec<u8>> {
-    let mut br = BitReader::new(compressed);
-    let seed_raw = br.read_bits(bbits)?;
-    let mut lastpix: i64 = sign_extend(seed_raw, bbits);
-
-    let mut out: Vec<i64> = Vec::with_capacity(n_pixels);
-    let mut i: usize = 0;
-    while i < n_pixels {
-        let stored_fs = br.read_bits(fsbits)? as i32;
-        let fs: i32 = stored_fs - 1;
-        let block_pixels = (blocksize as usize).min(n_pixels - i);
-
-        if fs < 0 {
-            for _ in 0..block_pixels {
-                out.push(lastpix);
-            }
-        } else if (fs as u32) >= fsmax {
-            for _ in 0..block_pixels {
-                let raw = br.read_bits(bbits)?;
-                let diff = unzigzag(raw);
-                lastpix = lastpix.wrapping_add(diff);
-                out.push(lastpix);
-            }
-        } else {
-            let k = fs as u32;
-            for _ in 0..block_pixels {
-                let top = br.read_unary()? as u64;
-                let bottom = if k > 0 { br.read_bits(k)? } else { 0 };
-                let zz = (top << k) | bottom;
-                let diff = unzigzag(zz);
-                lastpix = lastpix.wrapping_add(diff);
-                out.push(lastpix);
-            }
-        }
-        i += block_pixels;
-    }
-
-    if out.len() != n_pixels {
-        return Err(PyValueError::new_err(format!(
-            "RICE decode: produced {} pixels but expected {}",
-            out.len(), n_pixels
-        )));
-    }
-    Ok(cast_i64_to_target_bytes(&out, zbitpix))
-}
-
-// MSB-first bit writer for the RICE_1 encoder.  Cousin of
-// `BitReader`: bits are written into a partial byte from the high
-// end down, flushed whenever the byte fills.  Output is identical
+// MSB-first bit writer for the RICE_1 encoder: bits are written
+// into a partial byte from the high end down, flushed whenever the
+// byte fills.  Output is identical
 // (byte-for-byte) to cfitsio's `output_nbits` + `done_outputing_bits`
 // flush — the encoded stream is uniquely determined by the bit
 // sequence, regardless of internal buffer layout.
@@ -705,8 +555,8 @@ pub(crate) fn encode_rice(
             // ZigZag: maps signed → unsigned with negative-prefers-odd.
             // Equivalent to cfitsio's
             //   (pdiff<0) ? ~(pdiff<<1) : (pdiff<<1)
-            // in int (32-bit) arithmetic — and inverse of our
-            // decoder's `unzigzag`.
+            // in int (32-bit) arithmetic; the decoder undoes it
+            // inline.
             let zz: u32 = (pdiff as u32).wrapping_shl(1)
                 ^ ((pdiff >> 31) as u32);
             diff_buf.push(zz);
@@ -768,45 +618,6 @@ pub(crate) fn encode_rice(
     Ok(writer.finish())
 }
 
-// Cast a Vec<i64> of decoded pixel values to bytes in the target
-// (stored) dtype, numpy-native byte order.  ZBITPIX must be one
-// of the supported integer values (8/16/32/64); float ZBITPIX is
-// rejected upstream because the quantization layer (ZSCALE/ZZERO,
-// Phase 5) hasn't landed yet.
-fn cast_i64_to_target_bytes(values: &[i64], zbitpix: i32) -> Vec<u8> {
-    match zbitpix {
-        8 => {
-            let mut out = Vec::with_capacity(values.len());
-            for &v in values {
-                out.push(v as u8);
-            }
-            out
-        }
-        16 => {
-            let mut out = Vec::with_capacity(values.len() * 2);
-            for &v in values {
-                out.extend_from_slice(&(v as i16).to_ne_bytes());
-            }
-            out
-        }
-        32 => {
-            let mut out = Vec::with_capacity(values.len() * 4);
-            for &v in values {
-                out.extend_from_slice(&(v as i32).to_ne_bytes());
-            }
-            out
-        }
-        64 => {
-            let mut out = Vec::with_capacity(values.len() * 8);
-            for &v in values {
-                out.extend_from_slice(&v.to_ne_bytes());
-            }
-            out
-        }
-        _ => Vec::new(), // unreachable: zbitpix validated upstream
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,5 +674,14 @@ mod tests {
         // Garbage values are fine; panicking is not.
         let out = decode_rice(&c, 1, 4, 32, 32).unwrap();
         assert_eq!(out.len(), 4);
+    }
+
+    // BYTEPIX=8 has no defined RICE stream (see the note at the top
+    // of the file): decode must refuse it up front, whatever the
+    // bytes are, and the encoder must keep refusing it too.
+    #[test]
+    fn bytepix_8_rejected_on_decode_and_encode() {
+        assert!(decode_rice(&[0u8; 64], 4, 8, 32, 64).is_err());
+        assert!(encode_rice(&[0u8; 32], 4, 8, 32).is_err());
     }
 }
