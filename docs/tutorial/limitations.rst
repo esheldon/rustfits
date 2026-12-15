@@ -122,6 +122,18 @@ Cross-tool interop caveats
 These aren't rustfits limitations per se — they're points where
 the FITS ecosystem disagrees and rustfits picks one side.
 
+* **Compressed tables in astropy and fitsio** — neither library
+  implements the tiled-table compression convention.  astropy
+  7.2.0 and fitsio 1.3.0 both open a compressed table *without
+  raising*, but don't decompress it: the HDU appears as a one-row
+  binary table whose ``1QB`` cells hold the raw compressed bytes,
+  not the table's rows.  This is true of any compressed table,
+  including ones written by cfitsio's ``fpack``.  To use such a
+  table with those libraries, read it with rustfits and pass the
+  array along (e.g. ``astropy.table.Table(hdu.read())``), or
+  uncompress the file with cfitsio's ``funpack`` first.  astropy
+  support is tracked in `astropy issue #19983
+  <https://github.com/astropy/astropy/issues/19983>`_.
 * **astropy ``1PX(N)`` parser** — astropy 7.2.0 rejects bit-
   packed VLA columns (``1PX``/``1QX``) with ``VerifyError``
   during column setup.  rustfits writes spec-conforming
