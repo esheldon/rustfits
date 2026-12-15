@@ -16,9 +16,17 @@
 # pyftpdlib because pyftpdlib (through 2.2.0 on conda-forge) still
 # imports the `asynchat` module, removed from Python in 3.12 — it
 # doesn't work on our 3.12 / 3.14 matrix.  aioftp is asyncio-based.
+#
+# cfitsio is here for its command-line tools, not the library: the
+# conda-forge package ships `fpack` and `funpack`, which the
+# compressed-table tests use to build cfitsio-written ZTABLE fixtures
+# and to cross-check files rustfits writes.  conda-forge's fitsio
+# bundles its own cfitsio and does not pull this package in, so without
+# it those tests (88 as of 2026-12) skip.
 
 pytest
 fitsio
 astropy
 ruff
 aioftp
+cfitsio
