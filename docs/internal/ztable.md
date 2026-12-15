@@ -1024,3 +1024,70 @@ fixed and VLA), non-last HDU preserves trailing, **funpack
 byte-exact interop** on mutated files combining all forms, and
 same-handle vs reopen parity.
 
+
+
+## Status summary
+
+*Moved from `CLAUDE.md` (2026-12) when that file was trimmed.*
+
+
+ZTABLE is the BINTABLE counterpart of ZIMAGE: a normal BINTABLE
+shell carrying tile-compressed column data, with the original
+table's schema preserved via Z-prefixed cards.  Detection is
+`ZTABLE=T`.  Per-column: the original bytes for `ZTILELEN` rows
+are transposed to column-major, optionally byte-shuffled
+(GZIP_2), compressed, and stored as one `1QB`-descriptor heap
+blob.  The pyclass subclasses `TableHDU` so
+`isinstance(hdu, TableHDU)` holds.
+
+**Status: feature-complete.**  Read (whole-table, `rows=`,
+`__getitem__`, fancy-row, column-subset objects, VLA columns
+with the dual-descriptor heap layout, per-(tile, col) tile
+cache) and write (bulk via
+`create_table_hdu(..., compress=...)` accepting
+True/None/string/class/dict-of-overrides, VLA columns including
+PA strings, `append()` with merge-into-partial-last-tile,
+`repack()` with streaming staging, full `__setitem__` surface
+including all row forms, all column forms, all
+subset-then-rows forms, and VLA cells) all shipped.
+`add_checksum`/`verify_checksum` (ZHECKSUM/ZDATASUM over the
+equivalent uncompressed bytes, streamed per-tile incl. the
+VLA synthetic heap) covers fixed + VLA columns.  funpack
+(cfitsio's CLI decompressor) round-trips rustfits-written
+files byte-exactly across the entire test suite.
+
+Code: `src/hdu_table_compressed/` (per-responsibility files:
+`hdu.rs`, `meta.rs`, `read.rs`, `write_setup.rs`, `write.rs`,
+`append.rs`, `repack.rs`, `setitem.rs`, `checksum.rs`,
+`subset.rs`).  Reuses shared helpers from `src/hdu_table/`
+(`parse_columns`, `build_numpy_dtype`,
+`field_dtype_and_shape`, descriptor codecs) and `src/zimage/`
+(`encode_gzip1`, `encode_gzip2`, `encode_rice`,
+`gzip_decompress_bytes`).  Detection in
+`fits.rs::parse_hdus_from_file`: checks ZTABLE BEFORE ZIMAGE
+(defensive — they shouldn't both be set, ZIMAGE wins if they
+are).
+
+Accessors override TableHDU's so `nrows`, `__len__`, `dtype`,
+`colnames`, `units` parse the ORIGINAL-schema view via
+`synthesize_uncompressed_cards`.  Compression-specific
+accessors: `compression` returns `{col_name: ZCTYPn_value}`,
+`n_tiles` is the on-disk NAXIS2, `ztile_rows` is ZTILELEN.
+
+**Notable gotchas captured in the deep doc:** per-dtype default
+algorithm table (matches cfitsio's `fits_compress_table`
+defaults); complex columns (C/M) compressed as byte-flat
+GZIP_1 (not GZIP_2 — cfitsio's GZIP_2 table *decompressor*
+errors on complex even though its encoder writes it);
+original-descriptor offsets matter for funpack reconstruction
+(can't be all-zero); ZPCOUNT = original-heap size, not
+compressed heap; the merge-tile append's per-cell stream copy
++ dual-descriptor blob re-gzip dance; the streaming repack's
+fast-path/slow-path split.
+
+**For the full phase-by-phase implementation history (Phases
+1 → 6c-2e), the dual-descriptor heap mechanics, the per-tile
+read planner, the bench-fixtures-via-`fpack -table` setup
+because no Python lib writes ZTABLE, and the funpack-cross-
+verification strategy, see
+[docs/internal/ztable.md](ztable.md).**
