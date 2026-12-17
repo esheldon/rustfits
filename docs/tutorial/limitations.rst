@@ -145,6 +145,9 @@ the FITS ecosystem disagrees and rustfits picks one side.
   bug (TypeError on ``_compute_checksum(None)``) that triggers
   on its own writes too.  rustfits's self-verify is correct;
   we don't cross-verify ZHECKSUM against astropy.
+* **Float RICE images from rustfits 0.1.0 to 0.1.8** — these have
+  a wrong header value that astropy can't handle.  See
+  :ref:`repair-float-rice` below.
 * **i8 (``TLONGLONG``) RICE compression** — cfitsio's encoder
   doesn't support 64-bit RICE; fitsio refuses the write.
   rustfits rejects ``compress=Rice1()`` + i8 dtype upfront and
@@ -154,3 +157,36 @@ the FITS ecosystem disagrees and rustfits picks one side.
   A 64-bit image holding a 4-byte RICE stream (``ZBITPIX=64``
   with ``BYTEPIX=4``, which astropy 7 writes for int64 input) is a
   different layout and reads normally.
+
+.. _repair-float-rice:
+
+Repairing float RICE images from older versions
+-----------------------------------------------
+
+rustfits 0.1.0 to 0.1.8 wrote a wrong ``BYTEPIX`` value (-4 or -8
+instead of 4) in the header of float images compressed with
+``Rice1``.  astropy 7 crashes on these files and astropy 8 refuses
+to read them.  rustfits and fitsio read them correctly, and the
+pixel data is fine, so only the header needs fixing.
+
+To repair a file in place, using astropy:
+
+.. code-block:: python
+
+   from astropy.io import fits
+
+   with fits.open(
+       fname, mode="update", disable_image_compression=True
+   ) as hdus:
+       for hdu in hdus:
+           hdr = hdu.header
+           if hdr.get("ZCMPTYPE") == "RICE_1" and hdr.get("ZVAL2", 4) < 0:
+               hdr["ZVAL2"] = 4
+
+Keep ``disable_image_compression=True``: it makes astropy edit the
+header without decompressing the image.  Files that don't have the
+problem are left unchanged, so it is safe to run on a whole
+directory.  Checksums stay valid.
+
+Integer images, and float images compressed with other algorithms,
+were not affected.
