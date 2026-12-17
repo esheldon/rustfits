@@ -307,6 +307,8 @@ Three sets of dependencies, three install commands, one build tool:
 - Focused suite during iteration; full `pytest` before commit.
 - `cargo clippy --lib` is at zero warnings; keep it there (CI doesn't
   gate on it yet).
+- User-visible changes get a brief entry in `CHANGES.md`, under the
+  unreleased version at the top.
 - After a version bump, commit `Cargo.toml` + `Cargo.lock` together (CI
   checks `cargo metadata --locked`; release wheels build `--locked`).
 
