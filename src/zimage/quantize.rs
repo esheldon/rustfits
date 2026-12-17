@@ -396,17 +396,17 @@ struct NoiseStats {
 
 // Median of an f32 slice in place, using std's quickselect.
 // Matches cfitsio's `quick_select_float`: returns the value at
-// position n/2 after partial sort (so for odd-length the true
-// median; for even-length the upper-middle element).
+// position (n-1)/2 after partial sort (so for odd-length the true
+// median; for even-length the lower-middle element).
 fn quick_select_f32(arr: &mut [f32]) -> f32 {
-    let k = arr.len() / 2;
+    let k = (arr.len() - 1) / 2;
     *arr.select_nth_unstable_by(k, |a, b| {
         a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
     }).1
 }
 
 fn quick_select_f64(arr: &mut [f64]) -> f64 {
-    let k = arr.len() / 2;
+    let k = (arr.len() - 1) / 2;
     *arr.select_nth_unstable_by(k, |a, b| {
         a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
     }).1

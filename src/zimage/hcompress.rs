@@ -1176,6 +1176,11 @@ fn hinv_i64(
 // ===== Cast the decoded coefficient array to the target dtype bytes
 // in numpy native byte order.  Same shape as the rice.rs
 // cast_i64_to_target_bytes helper. =====
+//
+// With lossy compression a pixel near the limit of its type can decode
+// to slightly beyond it.  Such values are clipped: a plain cast would
+// wrap them around to the opposite end of the range.  (cfitsio clips
+// i16, raises an error for u8 and wraps i32.)
 
 fn cast_i32_to_target_bytes(
     a: &[i32], bytepix: u32, zbitpix: i32,
@@ -1184,14 +1189,15 @@ fn cast_i32_to_target_bytes(
     match (bytepix, zbitpix) {
         (1, 8) => {
             // u8 image — values are stored as u8 but the coefficient
-            // pipeline is signed.  cfitsio casts via `(unsigned char)`.
+            // pipeline is signed.
             let mut out = Vec::with_capacity(n);
-            for &v in a { out.push(v as u8); }
+            for &v in a { out.push(v.clamp(0, u8::MAX as i32) as u8); }
             Ok(out)
         }
         (2, 16) => {
             let mut out = Vec::with_capacity(n * 2);
             for &v in a {
+                let v = v.clamp(i16::MIN as i32, i16::MAX as i32);
                 let bytes = (v as i16).to_ne_bytes();
                 out.extend_from_slice(&bytes);
             }
@@ -1219,10 +1225,9 @@ fn cast_i64_to_target_bytes(
     match (bytepix, zbitpix) {
         (4, 32) => {
             // 32-bit image, decoded via i64 internal precision.
-            // cfitsio's fits_hdecompress64 packs back to int via
-            // `iarray[ii] = (int) a[ii]` (lines 173-174).
             let mut out = Vec::with_capacity(n * 4);
             for &v in a {
+                let v = v.clamp(i32::MIN as i64, i32::MAX as i64);
                 let bytes = (v as i32).to_ne_bytes();
                 out.extend_from_slice(&bytes);
             }

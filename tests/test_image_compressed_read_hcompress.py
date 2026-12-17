@@ -10,7 +10,7 @@ Covers:
     - Integer ZBITPIX 8 / 16 / 32, lossless (hcomp_scale=0)
     - Non-square shapes and edge tiles
     - Whole-image read + slicing parity with ImageHDU
-    - SMOOTH=1 rejection (hsmooth boundary clauses not ported yet)
+    - SMOOTH=1 agreement with cfitsio
 """
 
 import os
@@ -202,58 +202,54 @@ def test_hcompress_lossy_scale4_matches_cfitsio():
 # ---------------------- SMOOTH=1 round trip ------------------------
 
 
-@pytest.mark.parametrize("hcomp_scale", [4.0, 16.0])
-def test_hcompress_smooth_matches_cfitsio(hcomp_scale):
-    """SMOOTH=1 + lossy: the hsmooth pass must reproduce cfitsio's
-    output bit-exactly.  Tested across two scales so the smoothing
-    has visible effect (smax = scale/2)."""
-    with tempfile.TemporaryDirectory() as tmp:
-        shape = (32, 48)
-        # Slowly varying pattern so the smoothing has meaningful
-        # interpolated targets; pure noise would be uninteresting.
-        data = np.fromfunction(
-            lambda i, j: ((i * 11 + j * 5) % 200).astype(np.int16),
-            shape,
-        )
-        fname = os.path.join(tmp, "t.fits.fz")
-        with fitsio.FITS(fname, "rw") as f:
-            f.write(
-                data,
-                compress="HCOMPRESS",
-                tile_dims=(16, 24),
-                hcomp_scale=hcomp_scale,
-                hcomp_smooth=1,
-                qlevel=None,
-            )
-        with fitsio.FITS(fname, "r") as f:
-            cfitsio_out = f[1].read()
-        with rustfits.FITS(fname, "r") as f:
-            our_out = f[1].read()
-        assert our_out.dtype == cfitsio_out.dtype
-        np.testing.assert_array_equal(our_out, cfitsio_out)
+def _blobs(shape, dtype, seed):
+    """Some smooth blobs plus noise, so that smoothing changes pixels."""
+    rng = np.random.default_rng(seed)
+    y, x = np.indices(shape)
+    amp = 100 if dtype == "u1" else 5000
+    image = np.full(shape, amp / 5.0)
+    for _ in range(6):
+        cy, cx = rng.uniform(0, shape[0]), rng.uniform(0, shape[1])
+        r2 = (y - cy) ** 2 + (x - cx) ** 2
+        width = rng.uniform(2, 12)
+        image += amp * rng.uniform(0.1, 0.3) * np.exp(-r2 / (2 * width**2))
+    image += rng.normal(size=shape) * amp * 0.02
+    return image.astype(dtype)
 
 
-def test_hcompress_smooth_int32_matches_cfitsio():
-    """SMOOTH=1 on ZBITPIX=32 — exercises the i64-internal path's
-    hsmooth_i64."""
+@pytest.mark.parametrize("dtype", ["u1", "i2", "i4"])
+@pytest.mark.parametrize("scale", [5, 20, 100])
+@pytest.mark.parametrize(
+    "shape, tile",
+    [((32, 48), (16, 24)), ((37, 53), (37, 53)), ((64, 7), (16, 7))],
+)
+def test_hcompress_smooth_matches_cfitsio(dtype, scale, shape, tile):
+    """
+    Smoothed pixels are the same as cfitsio's.  "i4" uses separate
+    64-bit code.
+    """
+    data = _blobs(shape, dtype, seed=scale)
+    out = {}
     with tempfile.TemporaryDirectory() as tmp:
-        shape = (32, 48)
-        data = np.fromfunction(
-            lambda i, j: ((i * 1009 + j * 503) % 50_000).astype(np.int32),
-            shape,
-        )
-        fname = os.path.join(tmp, "t.fits.fz")
-        with fitsio.FITS(fname, "rw") as f:
-            f.write(
-                data,
-                compress="HCOMPRESS",
-                tile_dims=(16, 24),
-                hcomp_scale=8.0,
-                hcomp_smooth=1,
-                qlevel=None,
-            )
-        with fitsio.FITS(fname, "r") as f:
-            cfitsio_out = f[1].read()
-        with rustfits.FITS(fname, "r") as f:
-            our_out = f[1].read()
-        np.testing.assert_array_equal(our_out, cfitsio_out)
+        for smooth in (0, 1):
+            fname = os.path.join(tmp, f"t{smooth}.fits.fz")
+            with fitsio.FITS(fname, "rw") as f:
+                f.write(
+                    data,
+                    compress="HCOMPRESS",
+                    tile_dims=tile,
+                    # Negative means an absolute scale.  A positive one
+                    # is multiplied by the noise, which can be 0.
+                    hcomp_scale=-scale,
+                    hcomp_smooth=smooth,
+                    qlevel=None,
+                )
+            with fitsio.FITS(fname, "r") as f:
+                expected = f[1].read()
+            with rustfits.FITS(fname, "r") as f:
+                out[smooth] = f[1].read()
+            assert out[smooth].dtype == expected.dtype
+            np.testing.assert_array_equal(out[smooth], expected)
+    # Make sure this tests something.
+    assert (out[0] != data).any()
+    assert (out[0] != out[1]).any()

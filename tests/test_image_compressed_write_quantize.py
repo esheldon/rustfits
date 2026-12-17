@@ -452,52 +452,52 @@ def test_fitsio_read_agrees_across_matrix(algorithm_name, method):
 #     .tobytes()) of the read-back array.
 _GOLDEN = {
     ("Rice1", "no_dither"): (
-        "221e121eb99d55ea3daa774a8d31b22625b27d1f4101b5e0d1ae061a8cd6dfed",
-        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
+        "9c6cee447b4ed7da5f99988a316a3457684555c7607abee9c13de99c0fed949b",
+        "08e8c41c46c7eb0b0d79032bb669fbf6a47bd3f6f9b798f639af2dc84ac7cb1b",
     ),
     ("Rice1", "dither1"): (
-        "b31d47f1c94ff3eb2f12af531192166eab9bba3bf40c19b5db0ddc0334586737",
-        "3f03700d94cb30c18934f6dc89e573664adfe02ef5e41a76de275edaa102c595",
+        "c47bd348b619ad286e815c271e82a67ed20436361a9371c8968f778a9ae0d20c",
+        "2d936e1de814d3813aa8e20e05eadb1f806cd789001ee3d74688838a75114743",
     ),
     ("Rice1", "dither2"): (
-        "4030788c1f9d98af984802563af71d031a6e79313978e05ecc21205ff7ecd18b",
-        "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
+        "5a009245a64baa725a67bcb10ce28ba5e84eb984ac24b1b9cd0a539f30e672b4",
+        "b7eb9f8006aca8d81c722ceedaccdb424e0eeb468bce69bb7b8d856c108fb43c",
     ),
     ("Gzip1", "no_dither"): (
-        "1fc0fe5201a742ddded42a4eec1619c836fa5c92c7f69b142fc25e3b55da3415",
-        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
+        "80f1c1d3752f597f8c12545c230f011508cba9adffe5e85664623b80b2983328",
+        "08e8c41c46c7eb0b0d79032bb669fbf6a47bd3f6f9b798f639af2dc84ac7cb1b",
     ),
     ("Gzip1", "dither1"): (
-        "bd834607acebf70774402fe33f462c859fb1b50125c6d115bf2b551b5c1e610b",
-        "3f03700d94cb30c18934f6dc89e573664adfe02ef5e41a76de275edaa102c595",
+        "e71c77623f6c0733a78cad9ce937ebf5ab84374f6397941202dce49c9a5f4455",
+        "2d936e1de814d3813aa8e20e05eadb1f806cd789001ee3d74688838a75114743",
     ),
     ("Gzip1", "dither2"): (
-        "d16fd5158c0c75ae63f1e9950befe602cd9fb498260b811debba57ebf40d0e97",
-        "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
+        "261a1b881f79a874c23ee828aa5d5e43bc8434b963628fe63aa02457667fef20",
+        "b7eb9f8006aca8d81c722ceedaccdb424e0eeb468bce69bb7b8d856c108fb43c",
     ),
     ("Gzip2", "no_dither"): (
-        "ad06fd61fda60930bd4b2e92e6c33723b370e56f4fbac47db30d7008fde4d038",
-        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
+        "c1baac8882118b1884e2e252f4d3779172af676a45d9aaef1b5761679ec94d27",
+        "08e8c41c46c7eb0b0d79032bb669fbf6a47bd3f6f9b798f639af2dc84ac7cb1b",
     ),
     ("Gzip2", "dither1"): (
-        "21e2e70ef68a38d4199788e2270ed181f2dfa41392078a03aed25467962ba25f",
-        "3f03700d94cb30c18934f6dc89e573664adfe02ef5e41a76de275edaa102c595",
+        "1696426cb06a972fcc55e006d19bf9a99fc96c80b4b5dcda090aa0fc9b4b4ed7",
+        "2d936e1de814d3813aa8e20e05eadb1f806cd789001ee3d74688838a75114743",
     ),
     ("Gzip2", "dither2"): (
-        "6ba177d563318f662ad9ddb92fdc12e91eb139e3d0b056cfeef016398910d828",
-        "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
+        "07113b552840d3738bc1edb278b4cd45d9139d2a33c300ad2d6fa0a4eacd8d9a",
+        "b7eb9f8006aca8d81c722ceedaccdb424e0eeb468bce69bb7b8d856c108fb43c",
     ),
     ("Hcompress1", "no_dither"): (
-        "263e7851844204bb42e5cb1a6bf69e79dc98ebc80ac1cf477dba96dd0c54a113",
-        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
+        "c0f281e4c3226f83471fb851c3952f213ad705082396f1f2429f98d01b3fa648",
+        "08e8c41c46c7eb0b0d79032bb669fbf6a47bd3f6f9b798f639af2dc84ac7cb1b",
     ),
     ("Hcompress1", "dither1"): (
-        "e8e22e1400247cf9bdd7b452fe443da3a79904cd19dfacab9bf69487a44c39a2",
-        "3f03700d94cb30c18934f6dc89e573664adfe02ef5e41a76de275edaa102c595",
+        "784c91cf084276bfd6cecd27804f39cbc415c4f0ae74b7737e80b0e73b14b1ad",
+        "2d936e1de814d3813aa8e20e05eadb1f806cd789001ee3d74688838a75114743",
     ),
     ("Hcompress1", "dither2"): (
-        "feb74cd00e2c767758ca1ea8cd06919863d534084f8b793889a8ecfb576480b4",
-        "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
+        "adbe093047170b2f04e5b28f896bf6db1ea5b940e8c746df4e51f29b5ff59ca4",
+        "b7eb9f8006aca8d81c722ceedaccdb424e0eeb468bce69bb7b8d856c108fb43c",
     ),
 }
 
@@ -566,3 +566,55 @@ def test_default_seed_emits_one():
                 quantize=rustfits.Quantize(seed=0),
             )
             assert f[1].header["ZDITHER0"] == 1
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+@pytest.mark.parametrize("method", ["no_dither", "dither1", "dither2"])
+@pytest.mark.parametrize("nan_fraction", [0, 0.05, 0.5, 0.95])
+@pytest.mark.parametrize(
+    "shape, tile",
+    [
+        ((20, 30), (5, 30)),
+        ((20, 31), (1, 31)),
+        # Tiles less than 9 pixels wide are treated as a single row.
+        ((20, 30), (4, 7)),
+        ((20, 6), (4, 6)),
+        # Too few pixels to measure the noise.
+        ((20, 6), (1, 6)),
+    ],
+)
+def test_same_quantization_as_fitsio(dtype, method, nan_fraction, shape, tile):
+    """
+    The step between quantized values comes from the noise measured in
+    each tile.  If it is the same as cfitsio's, so are the pixels.
+    """
+    rng = np.random.default_rng(5)
+    data = (50 + 3 * rng.normal(size=shape)).astype(dtype)
+    data[rng.random(shape) < nan_fraction] = np.nan
+    qmethod = {"no_dither": -1, "dither1": 1, "dither2": 2}[method]
+    with tempfile.TemporaryDirectory() as tmp:
+        ours = os.path.join(tmp, "ours.fits.fz")
+        theirs = os.path.join(tmp, "theirs.fits.fz")
+        with rustfits.FITS(ours, "w+") as f:
+            f.write_image(
+                data,
+                compress=rustfits.Rice1(tile_shape=tile),
+                quantize=rustfits.Quantize(level=4.0, method=method, seed=7),
+            )
+        fitsio.write(
+            theirs,
+            data,
+            compress="RICE_1",
+            tile_dims=tile,
+            qlevel=4.0,
+            qmethod=qmethod,
+            dither_seed=7,
+        )
+        # Read both with rustfits, to compare only the writing.
+        with rustfits.FITS(ours) as f:
+            got = f[1].read()
+        with rustfits.FITS(theirs) as f:
+            expected = f[1].read()
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(data))
+    # The steps are about 0.5.  Allow for rounding on other platforms.
+    np.testing.assert_allclose(got, expected, rtol=0, atol=1e-4)
