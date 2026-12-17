@@ -971,7 +971,10 @@ impl CompressionConfigKind {
             Self::Gzip1(_) | Self::Gzip2(_) | Self::Plio1(_) => Vec::new(),
             Self::Rice1(r) => vec![
                 ("BLOCKSIZE", r.blocksize as i64),
-                ("BYTEPIX", (bitpix / 8) as i64),
+                // Width of the integers RICE encodes.  Floats are
+                // quantized to i32 first, so f4 and f8 are both 4
+                // (BITPIX is negative for floats).
+                ("BYTEPIX", if bitpix < 0 { 4 } else { bitpix as i64 / 8 }),
             ],
             Self::Hcompress1(h) => vec![
                 ("SCALE", h.scale as i64),

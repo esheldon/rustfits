@@ -452,15 +452,15 @@ def test_fitsio_read_agrees_across_matrix(algorithm_name, method):
 #     .tobytes()) of the read-back array.
 _GOLDEN = {
     ("Rice1", "no_dither"): (
-        "5b6642a8a04aae8a08dddaf6dbe11ce8f46f9e15a1efb645ca4e43f29c915161",
+        "f615afed1db98805eddff0e1394d94c54b3c6c7d1fd89845b2fe7f6e74773fe9",
         "29d9f483f6ff296bb0ebce1c506c8cdceaab1a82f5f76bc25644cb41af15f2d8",
     ),
     ("Rice1", "dither1"): (
-        "093b5bd4de9ff0c4b1b8b83ca5fdbb9f741f5a916457992228ed068c737cc7b7",
+        "b31d47f1c94ff3eb2f12af531192166eab9bba3bf40c19b5db0ddc0334586737",
         "3f03700d94cb30c18934f6dc89e573664adfe02ef5e41a76de275edaa102c595",
     ),
     ("Rice1", "dither2"): (
-        "8c1ef03a32f296a4d392d16ba160023dc78fda7e7fdb44c37a73f72b122e4f8e",
+        "4030788c1f9d98af984802563af71d031a6e79313978e05ecc21205ff7ecd18b",
         "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
     ),
     ("Gzip1", "no_dither"): (
