@@ -163,8 +163,10 @@ ZTABLE):
 3. If `new_pcount == current_pcount` (already compact), bail.
 4. Sort plans by `old_off` so the in-place fast path reads
    sequentially without backtracking.
-5. Decide fast vs slow path.  Fast path needs: for every
-   adjacent `[i, i+1]` pair in sorted-by-old_off order, plan
+5. Decide fast vs slow path.  Fast path needs: no cell moves
+   forward (`new_off <= old_off`; a forward move would overwrite
+   the rest of a cell bigger than the 1 MiB copy buffer), and for
+   every adjacent `[i, i+1]` pair in sorted-by-old_off order, plan
    i's write region ends at or before plan i+1's read region
    (`new_off + length <= next_read_start`).  Holds for the
    typical post-setitem orphan pattern (orphans before live

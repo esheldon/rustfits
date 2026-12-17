@@ -333,3 +333,57 @@ def test_repack_then_setitem_then_repack():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ---------------------------------------------------------------------------
+# Cells bigger than the 1 MiB copy buffer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trailing_hdu", [False, True])
+@pytest.mark.parametrize(
+    "sizes,row,new_size",
+    [
+        ([10, 400_000], 0, 20),
+        ([400_000, 400_000, 400_000], 1, 400_010),
+    ],
+)
+def test_repack_large_cell_moves_forward(
+    tmp_path, sizes, row, new_size, trailing_hdu
+):
+    """
+    Replacing a cell twice with a longer one leaves a gap after the old
+    cells, and repack moves the cells after it forward.  A cell bigger
+    than the copy buffer must not be overwritten before it is read.
+    """
+    fname = str(tmp_path / "t.fits")
+    rng = np.random.default_rng(5)
+
+    def cell(n):
+        return rng.integers(0, 2**31 - 1, n, dtype="i4")
+
+    data = np.empty(len(sizes), dtype=[("v", "O")])
+    for i, size in enumerate(sizes):
+        data["v"][i] = cell(size)
+    extra = np.arange(50, dtype="i4")
+
+    def check(fits):
+        got = fits[1]["v"][:]
+        for i in range(len(sizes)):
+            np.testing.assert_array_equal(got[i], data["v"][i])
+        if trailing_hdu:
+            np.testing.assert_array_equal(fits[2].read(), extra)
+
+    with rustfits.FITS(fname, "w+") as fits:
+        fits.write_table(data, var_dtypes={"v": "i4"})
+        if trailing_hdu:
+            fits.write_image(extra)
+    with rustfits.FITS(fname, "r+") as fits:
+        for _ in range(2):
+            data["v"][row] = cell(new_size)
+            fits[1]["v"][row] = data["v"][row]
+        fits[1].repack()
+        check(fits)
+    with rustfits.FITS(fname) as fits:
+        assert fits[1].header["PCOUNT"] == 4 * sum(len(v) for v in data["v"])
+        check(fits)

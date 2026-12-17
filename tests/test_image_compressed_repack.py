@@ -390,3 +390,28 @@ def test_repack_clears_tile_cache():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_repack_large_tile_moves_forward(tmp_path):
+    """
+    Replacing a tile twice with a longer one makes repack move the next
+    tile forward.  A tile bigger than the 1 MiB copy buffer must not be
+    overwritten before it is read.
+    """
+    fname = str(tmp_path / "c.fits")
+    rng = np.random.default_rng(6)
+    side = 600
+    data = rng.integers(0, 2**31 - 1, (2 * side, side), dtype="i4")
+    data[:side] = 0
+    with rustfits.FITS(fname, "w+") as fits:
+        fits.write_image(
+            data, compress=rustfits.Gzip1(tile_shape=(side, side))
+        )
+    with rustfits.FITS(fname, "r+") as fits:
+        for _ in range(2):
+            data[:10] = rng.integers(0, 2**31 - 1, (10, side))
+            fits[1][:10, :] = data[:10]
+        fits[1].repack()
+        np.testing.assert_array_equal(fits[1].read(), data)
+    with rustfits.FITS(fname) as fits:
+        np.testing.assert_array_equal(fits[1].read(), data)
