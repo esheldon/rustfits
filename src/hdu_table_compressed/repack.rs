@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::common::{
-    lock_file, parse_keyword, stream_copy_in_file,
+    lock_file, parse_keyword, stream_copy_in_file, write_data_fill,
 };
 use crate::hdu::HDU;
 use crate::hdu_table::{
@@ -338,6 +338,10 @@ pub(crate) fn repack_compressed_table_heap(
             }
         }
     }
+
+    write_data_fill(
+        &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
+    )?;
 
     // Update PCOUNT — disk-write-before-commit pattern.
     let cards_guard = super_.cards_write_lock()?;
@@ -706,6 +710,10 @@ fn repack_compressed_table_heap_vla(
             }
         }
     }
+
+    write_data_fill(
+        &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
+    )?;
 
     // Update PCOUNT (ZPCOUNT stays unchanged — original-heap
     // size is invariant under repack).

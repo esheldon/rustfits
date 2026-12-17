@@ -36,7 +36,7 @@ def test_create_empty_table_auto_formats():
             assert hdu.ncols == 5
             h = hdu.header
             assert h["TFORM1"] == "I20"
-            assert h["TFORM2"] == "E15.7"
+            assert h["TFORM2"] == "E15.8"
             assert h["TFORM3"] == "D25.17"
             assert h["TFORM4"] == "I20"
             assert h["TFORM5"] == "A10"

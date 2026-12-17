@@ -105,6 +105,17 @@ failure inside the shift loop, the post-shift `flush`, or the subsequent
 header `write_all`/`flush` DOES taint, because the file may now be
 inconsistent.  See the `check_not_tainted` block above.
 
+## The fill after the data
+
+FITS requires the bytes between the end of the data and the end of its
+last block to be zeros, or spaces for ASCII tables.  Anything that moves
+the end of the data must leave the fill right: shrinking leaves old data
+there, and `grow_file_to_at_least` leaves a copy of the next HDU's
+header.  `write_data_fill` (common.rs) writes it; repack, column
+insert / delete and the compressed-table write / append / setitem paths
+all end with it.  `tests/test_hdu_resize_mid_file.py` checks the fill
+for every resizing operation; add new ones to its `CASES`.
+
 ## Heap repack: drop orphans + shrink the file
 
 Both `TableHDU.repack()` (VLA tables) and

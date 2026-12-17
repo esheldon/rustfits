@@ -27,7 +27,7 @@ import rustfits
 DT = np.dtype(
     [
         ("ID", "i8"),  # -> I20
-        ("FLUX", "f4"),  # -> E15.7
+        ("FLUX", "f4"),  # -> E15.8
         ("MJD", "f8"),  # -> D25.17
         ("MASK", "u4"),  # -> I20 + TZERO=2^63 (unsigned-int trick)
         ("NAME", "S10"),  # -> A10

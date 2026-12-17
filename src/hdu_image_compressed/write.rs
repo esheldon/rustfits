@@ -932,7 +932,9 @@ pub(crate) fn write_compressed_image_data(
         cards_version,
     );
     let mut new_cards = cards_guard.clone_cards();
-    set_pcount_in_cards(&mut new_cards, total_heap_bytes);
+    let pcount = crate::hdu_table::pcount_after_write(
+        &new_cards, total_heap_bytes);
+    set_pcount_in_cards(&mut new_cards, pcount);
     {
         let mut g = lock_file(file_handle)?;
         let f = g.as_mut()

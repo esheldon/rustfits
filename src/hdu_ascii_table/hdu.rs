@@ -53,8 +53,8 @@ type AsciiMetaCache = Arc<Mutex<Option<(u64, Arc<AsciiTableMeta>)>>>;
 /// * ``Aw`` (text) → ``U<w>`` (numpy unicode string)
 /// * ``Iw`` (integer) → ``i8``
 /// * ``Fw.d`` / ``Ew.d`` (single-precision float) → ``f4`` when
-///   ``d <= 7``; ``f8`` when ``d > 7`` (cfitsio's E26.17 default
-///   for f8 input is correctly read as f8)
+///   ``d <= 7``, and for ``E15.8``, the format rustfits writes for
+///   ``f4``; otherwise ``f8`` (including cfitsio's default, E26.17)
 /// * ``Dw.d`` (double-precision float) → ``f8``
 ///
 /// Default ``scale=True`` applies ``TSCAL`` / ``TZERO``: the
@@ -548,7 +548,7 @@ impl AsciiTableHDU {
     /// data : numpy.ndarray
     ///     1-D ndarray of length ``NAXIS2``.  Supported dtype kinds:
     ///     ``i?`` (any signed-int width) → ``I20``; ``u?`` → ``I20``
-    ///     + ``TZERO=2**63`` (unsigned-int trick); ``f4`` → ``E15.7``;
+    ///     + ``TZERO=2**63`` (unsigned-int trick); ``f4`` → ``E15.8``;
     ///     ``f8`` → ``D25.17``; ``S<w>`` / ``U<w>`` → ``A<w>``.
     ///     Object-dtype (VLA) is rejected — ASCII tables have no
     ///     heap.
@@ -565,7 +565,7 @@ impl AsciiTableHDU {
     ///     ``TUNITn`` informational unit string.
     /// format : str, optional
     ///     Override the auto-picked ``TFORM`` string (e.g. ``"I10"``,
-    ///     ``"F12.4"``, ``"E15.7"``, ``"D25.17"``, ``"A20"``).
+    ///     ``"F12.4"``, ``"E15.8"``, ``"D25.17"``, ``"A20"``).
     ///     Letter must be compatible with the input dtype kind.
     ///
     /// Notes

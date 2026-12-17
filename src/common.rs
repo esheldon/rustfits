@@ -495,6 +495,40 @@ pub(crate) fn zero_fill_range(
     len: u64,
     tainted: &TaintFlag,
 ) -> PyResult<()> {
+    fill_range(file_handle, start, len, 0, tainted)
+}
+
+// Write the fill between the end of an HDU's data and the end of its
+// last 2880-byte block.  FITS requires zeros there (`fill` = 0), or
+// spaces for ASCII tables (`fill` = b' ').
+//
+// Call this at the end of any operation that moves the end of the data
+// and may have left something else behind it: shrinking leaves the old
+// data, and `grow_file_to_at_least` leaves a copy of the next HDU's
+// header.  Readers ignore those bytes, but fitsverify reports them as
+// an error.  The HDU must already have its final block-aligned extent.
+pub(crate) fn write_data_fill(
+    file_handle: &FileHandle,
+    data_offset: u64,
+    data_bytes: u64,
+    fill: u8,
+    tainted: &TaintFlag,
+) -> PyResult<()> {
+    let padded = crate::hdu_image::round_up_to_block(data_bytes);
+    fill_range(
+        file_handle, data_offset + data_bytes, padded - data_bytes,
+        fill, tainted,
+    )
+}
+
+// Write `len` copies of `byte` at `start`.
+pub(crate) fn fill_range(
+    file_handle: &FileHandle,
+    start: u64,
+    len: u64,
+    byte: u8,
+    tainted: &TaintFlag,
+) -> PyResult<()> {
     if len == 0 {
         return Ok(());
     }
@@ -504,20 +538,20 @@ pub(crate) fn zero_fill_range(
     f.seek(SeekFrom::Start(start)).map_err(|e| {
         tainted.store(true, Ordering::Release);
         PyIOError::new_err(format!(
-            "seek failed during zero-fill: {}; \
+            "seek failed during fill: {}; \
              the on-disk file is inconsistent — \
              close this FITS object and reopen the file to recover", e
         ))
     })?;
     const CHUNK: usize = 1 << 20;
-    let buf = vec![0u8; CHUNK];
+    let buf = vec![byte; CHUNK.min(len as usize)];
     let mut remaining = len as usize;
     while remaining > 0 {
         let n = std::cmp::min(remaining, CHUNK);
         f.write_all(&buf[..n]).map_err(|e| {
             tainted.store(true, Ordering::Release);
             PyIOError::new_err(format!(
-                "write failed during zero-fill: {}; \
+                "write failed during fill: {}; \
                  the on-disk file is inconsistent — \
                  close this FITS object and reopen the file to recover", e
             ))
@@ -527,7 +561,7 @@ pub(crate) fn zero_fill_range(
     f.flush().map_err(|e| {
         tainted.store(true, Ordering::Release);
         PyIOError::new_err(format!(
-            "flush failed after zero-fill: {}; \
+            "flush failed after fill: {}; \
              the on-disk file may be inconsistent — \
              close this FITS object and reopen the file to recover", e
         ))

@@ -2,8 +2,37 @@
 
 ## Unreleased
 
+### Bug fixes
+
+- Calling `write()` a second time on a compressed image, a compressed
+  table or a table with variable-length columns could leave a file that
+  can't be opened, if the new data took less space than the old.  All
+  earlier versions are affected.  No data is lost in such files: they
+  can be read again after setting `PCOUNT` back to its value from before
+  the second write.  The unused space now stays in the file until
+  `repack()` is called.
+- Appending to an ASCII table could overwrite the start of the next
+  HDU's header, after which the file could not be opened.  Whether it
+  happened depended on the row counts.  When the table was the last HDU,
+  the file could instead get extra spaces at the end.  All earlier
+  versions are affected.
+- `f8` values in ASCII tables are now written exactly.  Before, the last
+  digits were often wrong (11.0 was stored as 1.10000000000000009E+01),
+  with relative errors up to about 1e-15.
+- An ASCII table that was created but not yet written could not be read.
+  It now reads as blank fields: 0, or an empty string.  In unsigned
+  columns, blank is 2**63, because of their `TZERO` offset.
+- The unused space after the data is now always filled as the FITS
+  standard requires.  `repack()`, deleting a column, inserting a column
+  in an ASCII table, and appending or assigning to a compressed table
+  could leave old bytes there.  Readers ignore them, but `fitsverify`
+  reports an error.
+
 ### Other changes
 
+- `f4` columns in ASCII tables are now written as `E15.8` instead of
+  `E15.7`, which was one digit short of storing every `f4` exactly.
+  Columns with the format `E15.8` are now read as `f4`, not `f8`.
 - `help()` and the API docs now show the descriptions of `ImageHDU`,
   `CompressedImageHDU`, `TableHDU` and `CompressedTableHDU`, including
   how to slice them.  They were missing in all earlier versions.

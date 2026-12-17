@@ -198,7 +198,12 @@ Full detail in `docs/internal/file-layout.md`.
   or staging slow path → rewrite descriptors → shrink.  `repack`,
   `insert_column`, `delete_column` reject non-default `THEAP`.
 - **Heap model.**  `__setitem__` on VLA / compressed data appends new
-  cells and orphans the old ones; PCOUNT grows until `repack()`.
+  cells and orphans the old ones; PCOUNT grows until `repack()`.  A
+  second full `write()` reuses the heap from the start but never reduces
+  PCOUNT (`pcount_after_write`): nothing moves the HDUs behind it.
+- **Fill.**  Anything that moves the end of the data ends with
+  `write_data_fill` (zeros; spaces for ASCII tables).  Add new resizing
+  operations to `CASES` in `tests/test_hdu_resize_mid_file.py`.
 - **ASCII tables** pad the final block with spaces (0x20), not NUL, and
   pack TBCOL flush; partial writes pass `pad_to_block=false`.
 - **Durability.**  `close()` does NOT fsync (matches fitsio / astropy);

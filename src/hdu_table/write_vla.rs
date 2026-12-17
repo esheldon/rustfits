@@ -12,7 +12,7 @@ use crate::common::{
     check_not_tainted, lock_file, parse_keyword,
     shift_file_tail_and_update_offsets,
     shift_file_tail_backward_and_update_offsets, stream_copy_in_file,
-    zero_fill_range,
+    write_data_fill, zero_fill_range,
     FileHandle, RawBuffer, Storage,
 };
 use crate::hdu::HDU;
@@ -873,7 +873,9 @@ pub(crate) fn write_vla_aware(
     // VLA letters round-trip fine without the hint).
     let cards_guard = super_.cards_write_lock()?;
     let mut new_cards = cards_guard.clone_cards();
-    set_pcount_in_cards(&mut new_cards, total_heap_bytes as u64);
+    let new_pcount = super::write_fixed::pcount_after_write(
+        &new_cards, total_heap_bytes as u64);
+    set_pcount_in_cards(&mut new_cards, new_pcount);
     for (col_idx, col) in columns.iter().enumerate() {
         if col.tform_letter != 'X' { continue; }
         let Some(desc) = col.var_kind else { continue; };
@@ -1380,6 +1382,10 @@ pub(crate) fn repack_table_heap(super_: &HDU) -> PyResult<()> {
             })?;
         }
     }
+
+    write_data_fill(
+        &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
+    )?;
 
     // PCOUNT update — disk-write-before-commit ordering.
     let cards_guard = super_.cards_write_lock()?;

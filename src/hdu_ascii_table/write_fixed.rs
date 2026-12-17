@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 
 use crate::common::{
     lock_file, shift_file_tail_and_update_offsets, zero_fill_range,
-    BLOCK_SIZE,
 };
 use crate::hdu::HDU;
 use crate::header::card_int;
@@ -352,12 +351,11 @@ fn format_row(
 // is responsible for the header NAXIS2 card update and any
 // file-extent grow — this just formats + writes the row bytes.
 //
-// On success the last row's tail of the data section is padded to a
-// 2880-byte block boundary with ASCII spaces (NOT NUL) per the FITS
-// spec for ASCII tables.  The padding is only written when this call
-// covers all rows in the data section (start_offset == data_offset
-// AND n_rows == total NAXIS2) — partial-section writes leave the
-// existing pad untouched.
+// With `pad_to_block`, the space from the last written row to the next
+// 2880-byte block boundary is filled with ASCII spaces (NOT NUL) per
+// the FITS spec for ASCII tables.  Pass true only when this call
+// writes the table's last row (bulk write, append); writes to earlier
+// rows must leave what follows untouched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_ascii_table_data(
     py: Python<'_>,
@@ -400,8 +398,12 @@ pub(crate) fn write_ascii_table_data(
     }
 
     if pad_to_block {
-        let total = n_rows * row_width;
-        let pad_n = (BLOCK_SIZE - total % BLOCK_SIZE) % BLOCK_SIZE;
+        // From the absolute end of the data, not the size of this
+        // write: on append the table's earlier rows count too.  (Data
+        // sections start on a block boundary.)  Padding by the size of
+        // the appended rows alone ran into the next HDU.
+        let end = start_offset + (n_rows * row_width) as u64;
+        let pad_n = (round_up_to_block(end) - end) as usize;
         if pad_n > 0 {
             let pad = vec![b' '; pad_n];
             if let Err(e) = f.write_all(&pad) {

@@ -9,7 +9,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
 use crate::common::{
-    lock_file, shift_file_tail_and_update_offsets, zero_fill_range,
+    lock_file, parse_keyword, shift_file_tail_and_update_offsets,
+    zero_fill_range,
     FileHandle, RawBuffer, TaintFlag,
 };
 use crate::hdu::HDU;
@@ -891,6 +892,19 @@ pub(crate) fn set_pcount_in_cards(new_cards: &mut Vec<String>, new_pcount: u64) 
             .unwrap_or(new_cards.len() - 1);
         new_cards.insert(tfields_idx, trimmed);
     }
+}
+
+// The PCOUNT to store after a full `write()` whose heap takes
+// `new_heap_bytes`: never less than the current value.  The HDU may
+// have been written before with a larger heap, and reducing PCOUNT
+// without also moving the HDUs behind it makes the file unreadable.
+// The extra bytes are orphans, as after `__setitem__`; `repack()`
+// reclaims them.
+pub(crate) fn pcount_after_write(
+    cards: &[String], new_heap_bytes: u64,
+) -> u64 {
+    let current = parse_keyword(cards, "PCOUNT").unwrap_or(0).max(0) as u64;
+    current.max(new_heap_bytes)
 }
 
 // Inspect the input + names= kwarg and return the row count it

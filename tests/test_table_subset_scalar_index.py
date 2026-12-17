@@ -66,7 +66,7 @@ def _mk_compressed(path):
 
 
 def _mk_ascii(path):
-    # ASCII table -- I5 + E15.7 columns
+    # ASCII table -- I5 + E15.8 columns
     dt = np.dtype([("id", "i8"), ("flux", "f4")])
     rows = np.array(
         [(10, 1.5), (20, 2.5), (30, 3.5), (40, 4.5)],
