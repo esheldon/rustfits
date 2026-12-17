@@ -58,8 +58,9 @@ Plus 4 ASCII-specific cases in
 | `Aw` | `U<w>` (Python str; `as_bytes=True` -> `S<w>`) | `S<w>` or `U<w>` (ASCII-validated) |
 | `Iw` | always `i8` | any `i?` |
 | `Iw` + `TZERO=2^63` (unsigned-int trick) | `u8` | any `u?` |
-| `Fw.d` / `Ew.d` with `d <= 7` | `f4` | (write picks `E15.7` for `f4` input) |
-| `Fw.d` / `Ew.d` with `d > 7` | `f8` | — |
+| `Fw.d` / `Ew.d` with `d <= 7` | `f4` | — |
+| `E15.8` exactly | `f4` | (write picks `E15.8` for `f4` input) |
+| any other `Fw.d` / `Ew.d` with `d > 7` | `f8` | — |
 | `Dw.d` (any `d`) | `f8` | (write picks `D25.17` for `f8` input) |
 
 The `d <= 7` / `d > 7` split on `F/E` accommodates cfitsio's
@@ -67,6 +68,12 @@ default of writing both `f4` and `f8` as `E26.17` (NOT `E15.7` +
 `D25.17` as one might expect from the spec).  Astropy's narrower
 `E10.4` reads as `f4`; fitsio's wider `E26.17` reads as `f8`.
 See `F_E_F4_MAX_DECIMALS` in `src/hdu_ascii_table/read.rs`.
+
+`f4` is written as `E15.8` because 9 significant digits are needed to
+identify every `f4`; `E15.7`, the default through 0.1.9, changed the
+last bit of about 0.5-1% of values.  `E15.8` is a read exception rather
+than raising the limit to 8, so that other tools' 8-decimal columns,
+which may hold doubles, still read as `f8`.
 
 **TNULL short-circuit (Phase 2 design call worth remembering).**
 The ASCII-table TNULL sentinel is a STRING (unlike BINTABLE's
@@ -166,7 +173,7 @@ API on `AsciiTableHDU`:
 `data` must be a 1-D ndarray of length `NAXIS2` with a supported
 ASCII dtype kind (i? / u? / f4 / f8 / S? / U?).  Object dtype is
 rejected — ASCII has no heap.  The auto-pick format follows the
-same rules as `create_ascii_table_hdu` (I20 / E15.7 / D25.17 /
+same rules as `create_ascii_table_hdu` (I20 / E15.8 / D25.17 /
 A<w> + unsigned-int trick), or `format=` overrides per-letter.
 
 **Implementation.**  `src/hdu_ascii_table/edit.rs`.  Order of

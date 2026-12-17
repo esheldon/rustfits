@@ -242,7 +242,7 @@ def test_insert_unsigned_int_trick():
 
 
 def test_insert_with_format_override():
-    """format='E20.10' overrides the auto-picked E15.7 for f4 input."""
+    """format='E20.10' overrides the auto-picked E15.8 for f4 input."""
     with tempfile.TemporaryDirectory() as tmp:
         fn = os.path.join(tmp, "t.fits")
         _make_table(fn)
@@ -323,7 +323,7 @@ def test_delete_shifts_later_tbcols():
             tbcol3 = f[1].header["TBCOL3"]
 
         def mutate(f):
-            # Delete FLUX (E15.7 → 15 bytes wide)
+            # Delete FLUX (E15.8 → 15 bytes wide)
             f[1].delete_column("FLUX")
 
         def check(f, tag):

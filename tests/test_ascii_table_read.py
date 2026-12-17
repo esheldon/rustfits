@@ -446,7 +446,7 @@ def test_astropy_all_float_formats():
 
     Verifies the rustfits f4/f8 dispatch:
     - F/E with d <= 7 -> f4
-    - F/E with d > 7  -> f8
+    - F/E with d > 7  -> f8 (except E15.8, what rustfits writes for f4)
     - D (any d)       -> f8
 
     astropy itself returns f8 for ALL float columns regardless of

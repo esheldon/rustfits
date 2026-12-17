@@ -7,7 +7,7 @@ use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 
 use crate::common::{
-    grow_file_to_at_least, lock_file,
+    grow_file_to_at_least, lock_file, write_data_fill,
     FileHandle, FileLayout, TaintFlag,
 };
 use crate::zimage::compression_config::CompressionConfigKind;
@@ -197,26 +197,12 @@ pub(crate) fn write_compressed_table_data<'py>(
         }
     }
 
-    // One round-up to the FITS block boundary so the data section
-    // ends cleanly.  The grow helper already extends to multiples
-    // of BLOCK_SIZE, but if heap_cursor isn't a multiple of
-    // BLOCK_SIZE we need to make sure the tail is zero-filled.
-    let total_data_bytes = (n_tiles as u64 * descriptor_row_width as u64)
-        + heap_cursor;
-    let padded = round_up_to_block(total_data_bytes);
-    if padded > total_data_bytes {
-        let pad = padded - total_data_bytes;
-        let mut guard = lock_file(&super_.file)?;
-        let f = guard.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(data_offset + total_data_bytes))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&vec![0u8; pad as usize]).map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed table write: tail-pad write failed: {}", e))
-        })?;
-    }
+    let new_pcount = crate::hdu_table::pcount_after_write(cards, heap_cursor);
+    write_data_fill(
+        &super_.file, data_offset,
+        heap_start_offset - data_offset + new_pcount, 0,
+        &super_.tainted,
+    )?;
 
     // Write the descriptor table at the start of the data section.
     {
@@ -247,7 +233,7 @@ pub(crate) fn write_compressed_table_data<'py>(
     // (no original heap to size).
     let cards_guard = super_.cards_write_lock()?;
     let mut new_cards = cards.to_vec();
-    crate::hdu_table::set_pcount_in_cards(&mut new_cards, heap_cursor);
+    crate::hdu_table::set_pcount_in_cards(&mut new_cards, new_pcount);
     set_zpcount_in_cards(&mut new_cards, original_pcount);
     crate::header::rewrite_header_to_disk(
         &super_.file, &super_.offsets, &super_.layout,

@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use crate::common::{
     check_not_tainted, lock_file, parse_keyword,
     shift_file_tail_backward_and_update_offsets,
-    stream_copy_in_file,
+    stream_copy_in_file, write_data_fill,
 };
 use crate::hdu::HDU;
 use crate::hdu_image::serialize_header_to_disk_bytes;
@@ -320,6 +320,10 @@ pub(crate) fn repack_compressed_heap(
             })?;
         }
     }
+
+    write_data_fill(
+        &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
+    )?;
 
     // PCOUNT update — disk-write-before-commit.
     let cards_guard = super_.cards_write_lock()?;

@@ -188,34 +188,21 @@ pub(crate) fn format_d_field(
     format_e_field(value, decimals, dst, col_name, row_index)
 }
 
-// Manual scientific formatter producing "M.FFFE+XX".  Rust's `{:E}`
-// emits "1.5E3" (no '+' sign, no leading zero on exponent); cfitsio
-// emits "1.5000E+03" — match that for portability.  Round-up of the
-// mantissa to 10 is detected and re-normalized (e.g. 9.9995 with
-// d=3 becomes "1.000E+01" not "10.000E+00").
+// Scientific formatter producing "M.FFFE+XX".  Rust's `{:e}` gives
+// correctly rounded digits but a bare exponent ("1.5e3"); cfitsio
+// emits C's "%.*E" form ("1.5000E+03"), so only the exponent is
+// rewritten.  Don't compute the mantissa here as value / 10^exp: that
+// division rounds, and 11.0 came out as 1.10000000000000009E+01.
 fn format_scientific(value: f64, decimals: usize, exp_letter: char) -> String {
-    if value == 0.0 {
-        let mantissa = if decimals == 0 {
-            "0".to_string()
-        } else {
-            format!("0.{}", "0".repeat(decimals))
-        };
-        return format!("{}{}+00", mantissa, exp_letter);
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    let abs = value.abs();
-    let exp = abs.log10().floor() as i32;
-    let mantissa = abs / 10f64.powi(exp);
-    let formatted = format!("{:.*}", decimals, mantissa);
-    let (mantissa_str, final_exp) = if formatted.starts_with("10") {
-        let renorm = abs / 10f64.powi(exp + 1);
-        (format!("{:.*}", decimals, renorm), exp + 1)
-    } else {
-        (formatted, exp)
+    // Zero of either sign is written without one.
+    let value = if value == 0.0 { 0.0 } else { value };
+    let s = format!("{:.*e}", decimals, value);
+    let (mantissa, exp) = s.split_once('e').expect("{:e} has an exponent");
+    let (sign, digits) = match exp.strip_prefix('-') {
+        Some(digits) => ('-', digits),
+        None => ('+', exp),
     };
-    let exp_sign = if final_exp < 0 { '-' } else { '+' };
-    let exp_abs = final_exp.unsigned_abs();
-    format!("{}{}{}{}{:02}", sign, mantissa_str, exp_letter, exp_sign, exp_abs)
+    format!("{mantissa}{exp_letter}{sign}{digits:0>2}")
 }
 
 // Format a fixed-width A field from raw bytes.  Copies source bytes
@@ -290,6 +277,23 @@ mod tests {
         assert_eq!(&dst, b" -2.5000E-02");
         format_e_field(0.0, 4, &mut dst, "x", 0).unwrap();
         assert_eq!(&dst, b"  0.0000E+00");
+    }
+
+    // 17 decimals is the default for f8 columns.
+    #[test]
+    fn format_scientific_digits_are_exact() {
+        let f = |v, d| format_scientific(v, d, 'E');
+        assert_eq!(f(11.0, 17), "1.10000000000000000E+01");
+        assert_eq!(f(100.5, 17), "1.00500000000000000E+02");
+        assert_eq!(f(1e300, 17), "1.00000000000000005E+300");
+        assert_eq!(f(-5e-324, 17), "-4.94065645841246544E-324");
+        assert_eq!(f(-0.0, 2), "0.00E+00");
+        assert_eq!(f(9.9996e-5, 3), "1.000E-04");
+        assert_eq!(f(2000.0, 0), "2E+03");
+        for v in [0.1, 1.0 / 3.0, 13.5, 123456.789, f64::MAX,
+                  f64::MIN_POSITIVE] {
+            assert_eq!(f(v, 17).parse::<f64>().unwrap(), v);
+        }
     }
 
     #[test]

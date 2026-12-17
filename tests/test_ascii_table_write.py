@@ -101,7 +101,7 @@ def test_write_f4_round_trip():
         fname = _open_write(os.path.join(tmp, "t.fits"), dtype, data)
         with rustfits.FITS(fname) as f:
             arr = f[1].read()
-            # Read maps E15.7 (d=7) -> f4 per the d<=7 rule.
+            # E15.8, what we write for f4, reads back as f4.
             assert arr.dtype["X"] == np.dtype("f4")
             np.testing.assert_allclose(
                 arr["X"],
@@ -237,7 +237,7 @@ def test_write_overflow_raises_on_integer_too_wide():
 
 # ---------------------------------------------------------------------------
 # F (fixed-point) format — only reachable via formats=, since the
-# auto-pick for float input is E15.7 / D25.17
+# auto-pick for float input is E15.8 / D25.17
 # ---------------------------------------------------------------------------
 
 
@@ -475,3 +475,155 @@ def test_fitsio_reads_rustfits_output():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ------------------ E / D digits are exact --------------------------
+
+
+def test_write_f8_default_format_is_exact():
+    """
+    The default f8 format has 17 decimals, enough to identify every
+    double, so values must come back unchanged.  The written digits
+    used to be off in the last places: 11.0 was stored as
+    1.10000000000000009E+01.
+    """
+    rng = np.random.default_rng(0)
+    x = np.concatenate(
+        [
+            np.arange(-200, 200) * 0.5,
+            rng.normal(size=1000),
+            10 ** rng.uniform(-99, 99, 1000),
+        ]
+    )
+    data = np.zeros(x.size, dtype=[("x", "f8")])
+    data["x"] = x
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(path, "w+") as fits:
+            fits.create_ascii_table_hdu(data.dtype, nrows=x.size)
+            fits[1].write(data)
+            np.testing.assert_array_equal(fits[1].read()["x"], x)
+        with rustfits.FITS(path) as fits:
+            np.testing.assert_array_equal(fits[1].read()["x"], x)
+        with open(path, "rb") as fobj:
+            assert b" 1.10000000000000000E+01" in fobj.read()
+
+
+@pytest.mark.parametrize("fmt", ["E12.4", "D26.17", "E10.1", "E9.0"])
+def test_write_e_format_matches_printf(fmt):
+    """The text is what C's "%.*E" gives, as cfitsio writes it."""
+    width, decimals = (int(v) for v in fmt[1:].split("."))
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=500) * 10 ** rng.uniform(-30, 30, 500)
+    data = np.zeros(x.size, dtype=[("x", "f8")])
+    data["x"] = x
+    expected = "".join(f"{v:.{decimals}E}".rjust(width) for v in x.tolist())
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(path, "w+") as fits:
+            fits.create_ascii_table_hdu(
+                data.dtype, nrows=x.size, formats={"x": fmt}
+            )
+            fits[1].write(data)
+        with open(path, "rb") as fobj:
+            assert expected.encode() in fobj.read()
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["middle", "last"])
+@pytest.mark.parametrize(
+    "nrows, nappend",
+    [(200, 300), (1, 1), (10, 1000), (0, 5), (64, 1), (50, 100), (200, 64)],
+)
+def test_append_pads_to_block_end_only(nrows, nappend, last):
+    """
+    Appending fills up to the end of the table's last block and no
+    further, whatever the row counts.
+
+    The fill used to be computed from the appended rows alone, so it
+    could overwrite the header of the next HDU and make the file
+    unreadable.
+    """
+
+    def make(n, start):
+        out = np.zeros(n, dtype=[("id", "i8"), ("x", "f8")])
+        out["id"] = np.arange(start, start + n)
+        out["x"] = out["id"] * 0.5
+        return out
+
+    old, new = make(nrows, 0), make(nappend, 1000)
+    expected = np.concatenate([old, new])
+    img = np.arange(5000, dtype="i4")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(path, "w+") as fits:
+            fits.create_ascii_table_hdu(old.dtype, nrows=nrows)
+            if nrows:
+                fits[1].write(old)
+            if not last:
+                fits.write_image(img)
+        with rustfits.FITS(path, "r+") as fits:
+            fits[1].append(new)
+            np.testing.assert_array_equal(fits[1].read(), expected)
+            if not last:
+                np.testing.assert_array_equal(fits[2].read(), img)
+
+        assert os.path.getsize(path) % 2880 == 0
+        with rustfits.FITS(path) as fits:
+            np.testing.assert_array_equal(fits[1].read(), expected)
+            if not last:
+                np.testing.assert_array_equal(fits[2].read(), img)
+
+
+def test_write_f4_default_format_is_exact():
+    """f4 is written as E15.8, enough digits for every f4 value."""
+    rng = np.random.default_rng(2)
+    info = np.finfo("f4")
+    x = np.concatenate(
+        [
+            rng.normal(size=5000),
+            10 ** rng.uniform(-37, 38, 5000) * rng.choice([-1, 1], 5000),
+            [0, info.max, -info.max, info.tiny, -1e-45],
+        ]
+    ).astype("f4")
+    data = np.zeros(x.size, dtype=[("x", "f4")])
+    data["x"] = x
+
+    def check(hdu):
+        assert hdu.formats["x"] == "E15.8"
+        got = hdu.read()["x"]
+        assert got.dtype == np.dtype("f4")
+        np.testing.assert_array_equal(got, x)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(path, "w+") as fits:
+            fits.create_ascii_table_hdu(data.dtype, nrows=x.size)
+            fits[1].write(data)
+            check(fits[1])
+        with rustfits.FITS(path) as fits:
+            check(fits[1])
+
+
+@pytest.mark.parametrize(
+    "fmt, dtype",
+    [
+        ("E15.7", "f4"),
+        ("E15.8", "f4"),
+        ("E16.8", "f8"),
+        ("F15.8", "f8"),
+        ("D15.8", "f8"),
+    ],
+)
+def test_float_format_read_dtype(fmt, dtype):
+    """Only E15.8 is an exception to "more than 7 decimals is f8"."""
+    data = np.array([(1.5,)], dtype=[("x", "f8")])
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(path, "w+") as fits:
+            fits.create_ascii_table_hdu(
+                data.dtype, nrows=1, formats={"x": fmt}
+            )
+            fits[1].write(data)
+            assert fits[1].read().dtype["x"] == np.dtype(dtype)
+        with rustfits.FITS(path) as fits:
+            assert fits[1].read().dtype["x"] == np.dtype(dtype)

@@ -22,7 +22,9 @@ use crate::zimage::CompressionAlgorithm;
 
 use super::hdu::ColumnTileCache;
 use super::read::{decompress_column_slab, gzip_decompress_bytes};
-use crate::common::{grow_file_to_at_least, stream_copy_in_file};
+use crate::common::{
+    grow_file_to_at_least, stream_copy_in_file, write_data_fill,
+};
 use super::write::{encode_vla_column_tile, set_zpcount_in_cards};
 use super::write_setup::{
     ColPrep, build_and_encode_tile_col, encode_be_slab_to_heap_and_record,
@@ -633,11 +635,10 @@ pub(crate) fn append_compressed_table_data(
         new_input_row_cursor += rows_in_tile;
     }
 
-    // grow_file_to_at_least keeps the data section block-aligned;
-    // the bytes between heap_cursor and the block boundary are
-    // either zero (last HDU, set_len from OS) or HDU 2 header
-    // bytes that were shifted into place (non-last HDU).  Either
-    // way, don't overwrite them.
+    write_data_fill(
+        &super_.file, data_offset, new_descs_bytes + heap_cursor, 0,
+        &super_.tainted,
+    )?;
 
     // Step 5: write the updated descriptor table.
     {

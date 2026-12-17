@@ -22,7 +22,7 @@ use crate::zimage::CompressionAlgorithm;
 use super::append::decode_existing_tile_to_be_bytes;
 use super::hdu::ColumnTileCache;
 use super::read::{gzip_decompress_bytes};
-use crate::common::grow_file_to_at_least;
+use crate::common::{grow_file_to_at_least, write_data_fill};
 use super::write::set_zpcount_in_cards;
 use super::write_setup::{
     ColPrep, encode_be_slab_to_heap_and_record, encode_table_column_slab,
@@ -283,6 +283,12 @@ pub(crate) fn setitem_compressed_cols(
             )?;
         }
     }
+
+    write_data_fill(
+        &ctx.super_.file, ctx.data_offset,
+        heap_start_offset - ctx.data_offset + heap_cursor, 0,
+        &ctx.super_.tainted,
+    )?;
 
     // Write the (modified) descriptor table back at data_offset.
     {

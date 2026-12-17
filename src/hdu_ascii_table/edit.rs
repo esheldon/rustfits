@@ -37,7 +37,7 @@ use crate::common::{
     check_not_tainted, lock_file, parse_keyword,
     shift_file_tail_and_update_offsets,
     shift_file_tail_backward_and_update_offsets,
-    zero_fill_range,
+    write_data_fill, zero_fill_range,
 };
 use crate::hdu::HDU;
 use crate::hdu_image::round_up_to_block;
@@ -410,7 +410,9 @@ fn shuffle_main_for_delete(
 }
 
 // --------------------------------------------------------------------
-// Data-section grow / shrink (block-aligned)
+// Data-section grow / shrink (block-aligned), including the fill after
+// the data.  Insert calls this before moving any rows and delete after,
+// so the fill never lands on data that is still needed.
 // --------------------------------------------------------------------
 
 fn grow_or_shrink_data_extent(
@@ -422,7 +424,9 @@ fn grow_or_shrink_data_extent(
     let current_padded = round_up_to_block(old_data_bytes);
     let new_padded = round_up_to_block(new_data_bytes);
     if new_padded == current_padded {
-        return Ok(());
+        return write_data_fill(
+            &super_.file, data_offset, new_data_bytes, b' ', &super_.tainted,
+        );
     }
     let current_hdu_end = data_offset + current_padded;
     let new_hdu_end = data_offset + new_padded;
@@ -467,7 +471,9 @@ fn grow_or_shrink_data_extent(
             })?;
         }
     }
-    Ok(())
+    write_data_fill(
+        &super_.file, data_offset, new_data_bytes, b' ', &super_.tainted,
+    )
 }
 
 // --------------------------------------------------------------------

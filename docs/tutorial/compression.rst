@@ -199,7 +199,8 @@ Reclaiming heap orphans
 
 For both compressed images and compressed tables, mutations
 (``__setitem__``, ``extend``, ``append`` with merge-into-last-
-tile, VLA writes) leave orphaned bytes in the heap.  Call
+tile, VLA writes) leave orphaned bytes in the heap, and so does
+a second ``write`` that needs less space than the first.  Call
 ``repack()`` to rebuild the heap with only live data.  If the
 HDU is the last on disk the file shrinks via ``set_len``;
 otherwise later HDUs shift backward.

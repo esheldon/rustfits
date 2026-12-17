@@ -5,7 +5,7 @@
 //   - S<w>    -> A<w>
 //   - i? (any signed width)   -> I20
 //   - u? (any unsigned width) -> I20 + TZERO=2^63 (unsigned-int trick)
-//   - f4      -> E15.7
+//   - f4      -> E15.8
 //   - f8      -> D25.17
 //   - U<w>    -> A<w>  (UTF-32-LE source; ASCII-validated per cell)
 //   - b1      -> rejected (no native bool TFORM letter in ASCII tables)
@@ -25,6 +25,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::header::{card_int, card_string, card_uint, pad_to_card};
+use super::read::F4_TFORM;
 
 // Per-column write spec used only at create-time to emit header
 // cards.  `byte_offset` is the 0-based TBCOL - 1.  After create,
@@ -117,7 +118,10 @@ fn auto_format_for_dtype(
         ("u", 1) | ("u", 2) | ("u", 4) | ("u", 8) => {
             Ok(('I', 20, None, Some(1u64 << 63)))
         }
-        ("f", 4) => Ok(('E', 15, Some(7), None)),
+        ("f", 4) => {
+            let (letter, width, decimals) = F4_TFORM;
+            Ok((letter, width, Some(decimals), None))
+        }
         ("f", 8) => Ok(('D', 25, Some(17), None)),
         ("S", n) if n > 0 => Ok(('A', n, None, None)),
         // numpy U is UCS-4 (4 bytes/char); A field width = char count.

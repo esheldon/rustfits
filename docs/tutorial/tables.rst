@@ -427,7 +427,7 @@ What's different from binary tables:
 
 * **Narrower dtype mapping.**  Signed / unsigned ints map to
   ``I20`` (unsigned via the ``TZERO=2**63`` trick); ``f4`` →
-  ``E15.7``, ``f8`` → ``D25.17``; ``S<w>`` / ``U<w>`` →
+  ``E15.8``, ``f8`` → ``D25.17``; ``S<w>`` / ``U<w>`` →
   ``A<w>``.  Other numpy dtypes (``b1``, ``i1``, complex) are
   rejected.  Per-column overrides via
   ``formats={"col": "F12.4"}`` on create or ``format="..."``

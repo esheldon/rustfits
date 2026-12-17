@@ -40,6 +40,13 @@ use super::meta::AsciiTableMeta;
 // `E10.4` columns at f4 while handling cfitsio's wider emission.
 const F_E_F4_MAX_DECIMALS: usize = 7;
 
+// The TFORM rustfits writes for f4 columns: E15.8.  Nine significant
+// digits identify every f4 value, and 15 characters is the narrowest
+// field that also holds a sign.  This exact format reads back as f4;
+// other formats with 8 decimals (E16.8, say) stay f8, because they are
+// more likely to come from a double-precision column.
+pub(crate) const F4_TFORM: (char, usize, usize) = ('E', 15, 8);
+
 // Map an ASCII column to its numpy structured-field dtype string and
 // (currently empty) shape.  ASCII tables have no per-cell shape —
 // every field is a scalar, including A which is U<width>.
@@ -51,7 +58,9 @@ fn ascii_field_dtype(col: &AsciiColumn, scale: bool) -> String {
             'I' => "i8".to_string(),
             'F' | 'E' => {
                 let d = col.decimals.unwrap_or(0);
-                if d <= F_E_F4_MAX_DECIMALS { "f4" } else { "f8" }.to_string()
+                let is_f4 = d <= F_E_F4_MAX_DECIMALS
+                    || (col.tform_letter, col.byte_width, d) == F4_TFORM;
+                if is_f4 { "f4" } else { "f8" }.to_string()
             }
             'D' => "f8".to_string(),
             _ => unreachable!(

@@ -2838,7 +2838,7 @@ impl FITS {
     ///     * ``i2`` / ``i4`` / ``i8`` → ``I20``
     ///     * ``u1`` / ``u2`` / ``u4`` / ``u8`` → ``I20`` +
     ///       ``TZERO=2^63`` (unsigned-int trick)
-    ///     * ``f4`` → ``E15.7``
+    ///     * ``f4`` → ``E15.8``
     ///     * ``f8`` → ``D25.17``
     ///     * ``S<n>`` / ``U<n>`` → ``A<n>``
     ///
@@ -2905,6 +2905,12 @@ impl FITS {
 
         let offsets = append_header_and_data_to_file(
             &self.file, &cards, data_padded,
+        )?;
+        // The space is allocated as NUL bytes, which aren't allowed in
+        // an ASCII table.  Blank fields read as 0 or an empty string.
+        crate::common::fill_range(
+            &self.file, offsets.data_offset(), data_padded, b' ',
+            &self.tainted,
         )?;
         self.finalize_hdu(py, &cards, offsets, HduKind::AsciiTable)
     }
