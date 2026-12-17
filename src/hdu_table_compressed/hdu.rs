@@ -809,6 +809,7 @@ impl CompressedTableHDU {
             .map_err(|_| PyIOError::new_err(
                 "compress_configs lock poisoned"))?
             .clone();
+        let cache = Arc::clone(&slf.cache);
         let super_ = slf.into_super().into_super();
         let cards = super_.header_snapshot()?;
         let virtual_cards = synthesize_uncompressed_cards(&cards);
@@ -847,7 +848,10 @@ impl CompressedTableHDU {
             py, &super_, &cards, &per_column, &columns, &algorithms,
             cfgs.as_deref(), nrows, ztilelen, n_tiles,
             descriptor_row_width, data_offset,
-        )
+        )?;
+        // Tiles decoded by earlier reads hold the old data.
+        cache.clear();
+        Ok(())
     }
 
     /// Append rows to a compressed table.

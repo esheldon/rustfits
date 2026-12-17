@@ -3,6 +3,7 @@
 // and the VLA-aware variants of each.
 
 use pyo3::exceptions::{PyIOError, PyIndexError, PyValueError};
+use pyo3::basic::CompareOp;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PySlice, PyString};
 use std::io::{Seek, SeekFrom, Write};
@@ -370,6 +371,72 @@ pub(crate) fn setitem_multi_columns(
     Ok(())
 }
 
+// Convert values assigned to cells of a fixed column into an ndarray of
+// the dtype users see for that column (e.g. u2 for an unsigned column
+// stored as i2 + TZERO).  Raises ValueError if a value would change:
+// out of range, a lost fraction, or a string that is too long.  Rounding
+// to the precision of a float column is fine, and so is another input
+// dtype (a list, i8 into an i2 column) whose values fit.
+//
+// numpy's own conversion checks only Python ints; anything else it
+// casts silently, so 1.7 would become 1 and np.int64(2**40) become 0.
+pub(crate) fn convert_to_column_dtype<'py>(
+    py: Python<'py>,
+    col: &Column,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let np = py.import("numpy")?;
+    let (dtype_str, _) = field_dtype_and_shape(col, true)?;
+    let target = np.call_method1("dtype", (&dtype_str,))?;
+    let original = np.call_method1("asarray", (value,))?;
+    let original_dtype = original.getattr("dtype")?;
+    if original_dtype.eq(&target)? {
+        return Ok(original);
+    }
+    let kind = |d: &Bound<'py, PyAny>| -> PyResult<String> {
+        d.getattr("kind")?.extract()
+    };
+    let (from, to) = (kind(&original_dtype)?, kind(&target)?);
+
+    // The checks below report overflow; silence numpy's warning.
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("over", "ignore")?;
+    kwargs.set_item("invalid", "ignore")?;
+    let errstate = np.call_method("errstate", (), Some(&kwargs))?;
+    errstate.call_method0("__enter__")?;
+    let converted = np.call_method1("asarray", (value, &target));
+    errstate.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
+    let converted = converted?;
+
+    // Elementwise: did the value survive?
+    let is_text = |k: &str| k == "U" || k == "S";
+    let ok = if is_text(&to) && is_text(&from) {
+        // Trailing spaces aren't significant in FITS.
+        let rstrip = np.getattr("char")?.getattr("rstrip")?;
+        let text = original.call_method1("astype", ("U",))?;
+        rstrip.call1((text,))?
+            .rich_compare(rstrip.call1((&converted,))?, CompareOp::Eq)?
+    } else if is_text(&to) || is_text(&from) {
+        return Ok(converted);
+    } else if to == "f" || to == "c" {
+        if from == "O" {
+            return Ok(converted);
+        }
+        np.call_method1("isfinite", (&original,))?.rich_compare(
+            np.call_method1("isfinite", (&converted,))?, CompareOp::Eq)?
+    } else {
+        converted.rich_compare(&original, CompareOp::Eq)?
+    };
+    if !np.call_method1("all", (&ok,))?.is_truthy()? {
+        let bad = np.call_method1("logical_not", (ok,))?;
+        let first = original.get_item(bad)?.call_method1("item", (0,))?;
+        return Err(PyValueError::new_err(format!(
+            "column '{}': value {} can't be stored as {} without \
+             changing it", col.name, first.repr()?, target)));
+    }
+    Ok(converted)
+}
+
 // Write one cell at (row, col).  Called by the subset paths
 // (`hdu["col"][row] = v` and similar).  For a fixed-width column:
 // convert the value to the column's expected per-cell shape, encode
@@ -405,19 +472,14 @@ pub(crate) fn setitem_cell(
     }
 
     // Fixed cell: promote `value` to a length-1 per-column ndarray
-    // matching the column's expected dtype and shape.  np.asarray
-    // with the column dtype coerces Python ints / floats to the right
-    // width (NEP 50 raises OverflowError on out-of-range int → int
-    // narrowing).  np.broadcast_to handles 0-d scalars + pre-shaped
+    // matching the column's expected dtype and shape.
+    // np.broadcast_to handles 0-d scalars + pre-shaped
     // ndarrays uniformly; shape mismatches surface as numpy ValueError.
     let np = py.import("numpy")?;
     let expected_shape: Vec<usize> = column_expected_shape(col);
     let full_shape: Vec<usize> = std::iter::once(1)
         .chain(expected_shape.iter().copied()).collect();
-    let (dtype_str, _) = field_dtype_and_shape(col, false)?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", &dtype_str)?;
-    let arr = np.call_method("asarray", (value,), Some(&kwargs))?;
+    let arr = convert_to_column_dtype(py, col, value)?;
     let broadcast = np.getattr("broadcast_to")?
         .call1((arr, full_shape))?;
     let promoted = np.call_method1("ascontiguousarray", (broadcast,))?;
@@ -685,6 +747,15 @@ pub(crate) fn write_one_column_at_rows(
             "value has length {} but row selector picks {} rows",
             v_len, count)));
     }
+    // Check every value before writing the first row.
+    let value = match columns.iter()
+        .find(|c| c.name.eq_ignore_ascii_case(col_name))
+    {
+        Some(col) if col.var_kind.is_none() => {
+            convert_to_column_dtype(py, col, value)?
+        }
+        _ => value.clone(),
+    };
     for (i, &r) in row_indices.iter().enumerate() {
         let cell_value = value.get_item(i)?;
         let cards = super_.header_snapshot()?;
@@ -762,10 +833,22 @@ pub(crate) fn write_column_subset_at_rows(
         }
     }
 
+    // Check every value before writing the first row.
+    let mut fields = Vec::with_capacity(col_names.len());
+    for name in col_names {
+        let field = one_row_view.get_item(name.as_str())?;
+        fields.push(match columns.iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            Some(col) if col.var_kind.is_none() => {
+                convert_to_column_dtype(py, col, &field)?
+            }
+            _ => field,
+        });
+    }
     for (i, &r) in row_indices.iter().enumerate() {
-        for name in col_names {
-            let field_view = one_row_view.get_item(name.as_str())?;
-            let cell = field_view.get_item(i)?;
+        for (name, field) in col_names.iter().zip(&fields) {
+            let cell = field.get_item(i)?;
             let cards = super_.header_snapshot()?;
             setitem_cell(
                 py, super_, &cards, columns, nrows, row_width,
