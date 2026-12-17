@@ -179,6 +179,12 @@ Full detail in `docs/internal/file-layout.md`.
 - **Header overflow / grow.**  A header mutation that needs more blocks
   shifts the tail at `after_offset = data_offset`, then bumps self's
   `header_block_count` + `data_offset`.
+- **Header shrink: never.**  A header keeps its blocks when cards are
+  deleted (as in cfitsio).  The free space is blank cards just before
+  END, dropped from `cards` on open and reused by later additions.  So
+  `header_block_count` can exceed what `cards` needs: never work out a
+  header's size or offset from its cards, and write headers only through
+  `rewrite_header_to_disk`.
 - **Data grow** (image `extend`, table `append`): shift at
   `data_offset + current_padded`, `zero_fill_range` the gap; a last HDU
   just `set_len`s.  Self's offsets don't change.  VLA append also
@@ -357,6 +363,10 @@ with rustfits.FITS(fname, "r") as fits:
 Or a `_check_both(fname, fits, predicate)` helper for tests with multiple
 assertions.  Either is fine.
 
+`tests/test_fits_random_operations.py` runs random sequences of
+operations against numpy models; give a new operation an `op_*` method
+there.  It takes a seed range on the command line for longer runs.
+
 ### Test file naming (topic-prefix scheme)
 
 `tests/` is flat; files are named `test_<area>_<feature>.py` so `ls`
@@ -375,7 +385,8 @@ groups them by area.  `<area>` is one of:
 - `convenience` — the top-level `rustfits.read` / `rustfits.write`.
 
 `test_repr.py`, `test_docstrings.py` and
-`test_healsparse_bitpack_roundtrip.py` are intentionally unprefixed.  Name a test for the area + feature it
+`test_healsparse_bitpack_roundtrip.py` are intentionally unprefixed, and
+`layout_checks.py` holds shared checks on raw file structure.  Name a test for the area + feature it
 exercises, not the work item that introduced it (no "phaseN" names).
 
 ## Performance

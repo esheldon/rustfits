@@ -318,7 +318,7 @@ pub(crate) fn cards_with_datasum(
 // data section just to recompute DATASUM — the caller usually
 // just ran add_datasum which left the value in hand).
 pub(crate) fn cards_with_checksum(
-    cards: &[String], datasum: u32, key: &str,
+    cards: &[String], datasum: u32, key: &str, header_blocks: u64,
 ) -> Vec<String> {
     let mut new_cards: Vec<String> = cards.to_vec();
     // Step 1: placeholder.
@@ -330,7 +330,7 @@ pub(crate) fn cards_with_checksum(
     );
     // Steps 2 + 3: checksum the placeholder-header + data.
     let header_bytes = crate::hdu_image::serialize_header_to_disk_bytes(
-        &new_cards,
+        &new_cards, header_blocks,
     );
     let hsum = compute_checksum_bytes(0, &header_bytes);
     let total = ones_complement_add(hsum, datasum);

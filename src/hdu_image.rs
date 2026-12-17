@@ -19,7 +19,7 @@ use crate::common::{
     BLOCK_SIZE, CARDS_PER_BLOCK, CARD_SIZE,
 };
 use crate::hdu::HDU;
-use crate::header::card_int;
+use crate::header::{card_int, rewrite_header_to_disk};
 
 // Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
 // `cards_version` at parse time.
@@ -515,32 +515,10 @@ impl ImageHDU {
             ))?;
         new_cards[card_idx] = new_card.trim_end().to_string();
 
-        {
-            let mut guard = lock_file(&super_.file)?;
-            let file = guard.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-
-            let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-            let header_offset = data_offset - header_bytes.len() as u64;
-            file.seek(SeekFrom::Start(header_offset))
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-            file.write_all(&header_bytes).map_err(|e| {
-                super_.tainted.store(true, Ordering::Release);
-                PyIOError::new_err(format!(
-                    "header write failed mid-stream during extend: {}; \
-                     the on-disk file may be inconsistent — \
-                     close this FITS object and reopen the file to recover", e
-                ))
-            })?;
-            file.flush().map_err(|e| {
-                super_.tainted.store(true, Ordering::Release);
-                PyIOError::new_err(format!(
-                    "header flush failed during extend: {}; \
-                     the on-disk file may be inconsistent — \
-                     close this FITS object and reopen the file to recover", e
-                ))
-            })?;
-        }
+        rewrite_header_to_disk(
+            &super_.file, &super_.offsets, &super_.layout,
+            &new_cards, &super_.tainted,
+        )?;
 
         cards_guard.commit(new_cards.clone());
 
@@ -789,7 +767,7 @@ pub(crate) fn checksum_hdu_add_checksum(
     // inserted by cards_with_checksum BEFORE the checksum step;
     // we just hand it the data sum we already streamed.
     let new_cards = crate::checksum::cards_with_checksum(
-        &cards, datasum, checksum_key,
+        &cards, datasum, checksum_key, super_.offsets.header_block_count(),
     );
     commit_header_update(super_, new_cards)
 }
@@ -820,7 +798,8 @@ pub(crate) fn checksum_hdu_verify_checksum(
     }
     // Header bytes are BLOCK_SIZE-padded (2880 % 4 == 0), so the
     // header sum can seed the streaming data sum directly.
-    let header_bytes = serialize_header_to_disk_bytes(&cards);
+    let header_bytes = serialize_header_to_disk_bytes(
+        &cards, super_.offsets.header_block_count());
     let hsum = crate::checksum::compute_checksum_bytes(0, &header_bytes);
     let total = stream_data_section_checksum(super_, hsum)?;
     Ok(Some(total == 0xFFFF_FFFF))
@@ -2176,22 +2155,32 @@ pub(crate) fn round_up_to_block(n: u64) -> u64 {
     n.div_ceil(block) * block
 }
 
-pub(crate) fn serialize_header_to_disk_bytes(header: &[String]) -> Vec<u8> {
-    let num_blocks = header.len().div_ceil(CARDS_PER_BLOCK);
-    let total_size = num_blocks * BLOCK_SIZE;
-    let mut out = Vec::with_capacity(total_size);
-    for card in header {
-        let mut padded = card.clone();
-        if padded.len() < CARD_SIZE {
-            padded.push_str(&" ".repeat(CARD_SIZE - padded.len()));
-        } else if padded.len() > CARD_SIZE {
-            padded.truncate(CARD_SIZE);
-        }
-        out.extend_from_slice(padded.as_bytes());
+// The header as it is on disk, in at least `min_blocks` 2880-byte
+// blocks.  `header` ends with the END card.
+//
+// Space left over goes just before END, as blank cards.  END has to be
+// in the last block, because readers take the next block to be data.
+// The FITS standard lets blank cards there be treated as free space,
+// and `parse_hdus_from_file` drops them when reading.
+pub(crate) fn serialize_header_to_disk_bytes(
+    header: &[String], min_blocks: u64,
+) -> Vec<u8> {
+    let num_blocks = header.len().div_ceil(CARDS_PER_BLOCK)
+        .max(min_blocks as usize);
+    let mut out = vec![b' '; num_blocks * BLOCK_SIZE];
+    let Some((end, cards)) = header.split_last() else {
+        return out;
+    };
+    let first_card_of_last_block = (num_blocks - 1) * CARDS_PER_BLOCK;
+    let end_index = cards.len().max(first_card_of_last_block);
+    let mut put = |index: usize, card: &str| {
+        let n = card.len().min(CARD_SIZE);
+        out[index * CARD_SIZE..][..n].copy_from_slice(&card.as_bytes()[..n]);
+    };
+    for (i, card) in cards.iter().enumerate() {
+        put(i, card);
     }
-    while out.len() < total_size {
-        out.push(b' ');
-    }
+    put(end_index, end);
     out
 }
 

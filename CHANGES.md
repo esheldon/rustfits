@@ -4,6 +4,14 @@
 
 ### Bug fixes
 
+- Deleting header keys, deleting table columns or shortening a long
+  string value could leave a file that can't be read, because the header
+  then needed fewer 2880-byte blocks.  Deleting one key was enough if
+  the header had 37 cards, counting `END`.  All earlier versions are
+  affected.  The data in such files is intact: they can be repaired by
+  moving `END` to the last card of the space the header had before.
+  Deleting cards now leaves free space in the header, as cfitsio does,
+  and new keys reuse it.
 - Calling `write()` a second time on a compressed image, a compressed
   table or a table with variable-length columns could leave a file that
   can't be opened, if the new data took less space than the old.  All
@@ -19,6 +27,16 @@
 - `f8` values in ASCII tables are now written exactly.  Before, the last
   digits were often wrong (11.0 was stored as 1.10000000000000009E+01),
   with relative errors up to about 1e-15.
+- Assigning to cells of a table column (`hdu["x"][3] = value`), or to a
+  slice of one in a binary table, now raises if a value would change:
+  out of range, a fraction in an integer column, or a string that is too
+  long.  Before, 1.7 was stored as 1 and `np.int64(2**40)` as 0.  Values
+  of another dtype are still accepted when they fit.
+- Assigning to cells or slices of unsigned columns (`u2`, `u4`, `u8`) now
+  works.  It always raised an error in binary tables, as did single
+  cells in compressed tables.
+- Reading a compressed table after a second `write()` through the same
+  handle could return the old data.  The file itself was correct.
 - An ASCII table that was created but not yet written could not be read.
   It now reads as blank fields: 0, or an empty string.  In unsigned
   columns, blank is 2**63, because of their `TZERO` offset.

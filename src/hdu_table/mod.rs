@@ -26,8 +26,8 @@ pub(crate) use hdu::{
 };
 pub(crate) use iter::{make_table_iter, TableIter};
 pub(crate) use setitem::{
-    classify_setitem_key, coerce_to_len1_record, try_extract_column_name,
-    SetItemKey,
+    classify_setitem_key, coerce_to_len1_record, convert_to_column_dtype,
+    try_extract_column_name, SetItemKey,
 };
 pub(crate) use read::{
     build_numpy_dtype, build_var_cell_value, convert_column_cell,

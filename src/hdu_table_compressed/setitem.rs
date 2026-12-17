@@ -14,7 +14,7 @@ use crate::zimage::compression_config::CompressionConfigKind;
 use crate::hdu::HDU;
 use crate::hdu_table::{
     apply_transform_cell,
-    bytes_per_element, column_expected_shape, field_dtype_and_shape,
+    bytes_per_element, column_expected_shape, convert_to_column_dtype,
     serialize_vla_cell, validate_vla_cell, write_descriptor, Column,
 };
 use crate::zimage::CompressionAlgorithm;
@@ -605,7 +605,7 @@ pub(crate) fn resolve_structured_subset_value<'py>(
 // Promote a single-cell RHS to a length-1 per-column ndarray
 // matching the column's expected dtype + per-cell shape.  Same
 // coercion shape as the uncompressed-side `setitem_cell` helper:
-// asarray(value, dtype) + broadcast_to((1,) + per_cell_shape) +
+// convert_to_column_dtype + broadcast_to((1,) + per_cell_shape) +
 // ascontiguousarray.  Numpy's asarray + broadcast_to handle the
 // scalar / 0-d / pre-shaped cases uniformly and surface shape
 // mismatches as `ValueError`.
@@ -618,10 +618,7 @@ pub(crate) fn coerce_cell_value_to_len1<'py>(
     let expected_shape: Vec<usize> = column_expected_shape(col);
     let full_shape: Vec<usize> = std::iter::once(1)
         .chain(expected_shape.iter().copied()).collect();
-    let (dtype_str, _) = field_dtype_and_shape(col, false)?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", &dtype_str)?;
-    let arr = np.call_method("asarray", (value,), Some(&kwargs))?;
+    let arr = convert_to_column_dtype(py, col, value)?;
     let broadcast = np.getattr("broadcast_to")?
         .call1((arr, full_shape))?;
     np.call_method1("ascontiguousarray", (broadcast,))

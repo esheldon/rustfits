@@ -370,7 +370,7 @@ pub(crate) fn compressed_table_add_checksum(super_: &HDU) -> PyResult<()> {
     let synth_zero = build_equivalent_uncompressed_table_header(
         &cards, &datasum_str, "0000000000000000")?;
     let synth_bytes =
-        crate::hdu_image::serialize_header_to_disk_bytes(&synth_zero);
+        crate::hdu_image::serialize_header_to_disk_bytes(&synth_zero, 0);
     let hsum = crate::checksum::compute_checksum_bytes(0, &synth_bytes);
     let total = crate::checksum::ones_complement_add(hsum, datasum);
     let encoded = crate::checksum::encode_checksum_ascii(total, true);
@@ -419,7 +419,7 @@ pub(crate) fn compressed_table_verify_checksum(super_: &HDU) -> PyResult<Option<
         &cards, zdatasum_str.trim(), zhecksum_str.trim(),
     )?;
     let synth_bytes =
-        crate::hdu_image::serialize_header_to_disk_bytes(&synth);
+        crate::hdu_image::serialize_header_to_disk_bytes(&synth, 0);
     let hsum = crate::checksum::compute_checksum_bytes(0, &synth_bytes);
     // synth_bytes is BLOCK_SIZE-padded (2880 % 4 == 0), so we can
     // seed the data stream with hsum directly — no leftover bytes

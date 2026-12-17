@@ -23,8 +23,8 @@ use crate::common::{
     lock_file, shift_file_tail_and_update_offsets, zero_fill_range,
 };
 use crate::hdu::HDU;
-use crate::header::card_int;
-use crate::hdu_image::{round_up_to_block, serialize_header_to_disk_bytes};
+use crate::header::{card_int, rewrite_header_to_disk};
+use crate::hdu_image::round_up_to_block;
 
 use super::columns::AsciiColumn;
 use super::format::{
@@ -516,29 +516,10 @@ pub(crate) fn append_ascii_table(
         .ok_or_else(|| PyValueError::new_err("header missing NAXIS2"))?;
     new_cards[card_idx] = new_card.trim_end().to_string();
 
-    {
-        let mut guard = lock_file(&super_.file)?;
-        let file = guard.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        let header_offset = data_offset - header_bytes.len() as u64;
-        file.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        file.write_all(&header_bytes).map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "header write failed during append: {}; close + \
-                 reopen the file to recover", e,
-            ))
-        })?;
-        file.flush().map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "header flush failed during append: {}; close + \
-                 reopen the file to recover", e,
-            ))
-        })?;
-    }
+    rewrite_header_to_disk(
+        &super_.file, &super_.offsets, &super_.layout,
+        &new_cards, &super_.tainted,
+    )?;
     cards_guard.commit(new_cards);
 
     // Write the new rows at the tail of the data section.  Pad the

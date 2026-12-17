@@ -55,6 +55,23 @@ The back-to-front copy order is what makes the in-place shift safe with
 overlapping source and destination.  The argument is documented in detail
 in the doc-comment on `shift_file_tail_and_update_offsets` in `common.rs`.
 
+## Header deletions: the space stays in the header
+
+Deleting cards never moves the data, even when the remaining cards need
+fewer blocks.  `serialize_header_to_disk_bytes` puts the free space
+before END as blank cards, so that END stays in the last block;
+`parse_hdus_from_file` drops blank cards directly before END, so that
+they count as free space again after reopening.  The FITS standard
+(4.4.2.4) allows both, and cfitsio works the same way.  astropy shrinks
+the header instead, by rewriting the whole file.
+
+We chose this over shrinking because deletions stay cheap on large files
+and the blanks cfitsio leaves get reused.  The cost is that
+`header_block_count` can be more than the cards need.  Through 0.1.9, 15
+write paths computed the header's offset from its cards; they now all go
+through `rewrite_header_to_disk`.  The checksum code takes the block
+count too, since CHECKSUM covers every header block.
+
 ## Image overflow: in-place data-section grow
 
 `ImageHDU.extend` uses the same `shift_file_tail_and_update_offsets`
