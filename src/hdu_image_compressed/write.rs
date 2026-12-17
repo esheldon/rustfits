@@ -135,6 +135,8 @@ struct IntTileCtx {
     inner_byte_width: u64,
     blocksize: u32,
     hcompress_scale: i32,
+    // Stored value of blank pixels.  None for float HDUs.
+    blank: Option<i64>,
     // None → codec default (zlib level 6).  Only consulted by
     // GZIP_1 / GZIP_2 encoders; other algorithms ignore it.
     gzip_level: Option<u32>,
@@ -158,6 +160,61 @@ struct FloatTileCtx {
     gzip_level: Option<u32>,
 }
 
+// Some pixels are stored as a special value: blank integers, NaN, and
+// exact zeros with SUBTRACTIVE_DITHER_2.  Lossy compression changes the
+// value, after which the pixel reads as an ordinary number, so refuse.
+// (The FITS standard, 10.2.2, describes storing a mask of such pixels.
+// We don't support that, nor do cfitsio and astropy.)
+//
+// `find_special` returns a description of a special pixel if there is
+// one.  It is only called if the compression is lossy.  Encoding comes
+// before any change to the file, so failing here is safe.
+fn check_special_pixels(
+    algorithm: crate::zimage::CompressionAlgorithm,
+    hcompress_scale: i32,
+    find_special: impl FnOnce() -> Option<&'static str>,
+) -> PyResult<()> {
+    let is_lossy = hcompress_scale > 1
+        && algorithm == crate::zimage::CompressionAlgorithm::Hcompress1;
+    if !is_lossy {
+        return Ok(());
+    }
+    let Some(what) = find_special() else { return Ok(()) };
+    Err(PyValueError::new_err(format!(
+        "the image has {what}, which can't be stored with lossy \
+         HCOMPRESS_1 compression (scale={hcompress_scale}): they could be \
+         read back as ordinary numbers.  Use scale=0, or another \
+         algorithm such as Rice1."
+    )))
+}
+
+// The special pixels in a quantized float tile.
+fn find_special_quantized(values: &[i32]) -> Option<&'static str> {
+    use crate::zimage::quantize::{NULL_VALUE_I32, ZERO_VALUE_I32};
+    values.iter().find_map(|&v| match v {
+        NULL_VALUE_I32 => Some("NaN or infinite pixels"),
+        ZERO_VALUE_I32 => Some("zeros to be kept exact (method 'dither2')"),
+        _ => None,
+    })
+}
+
+// The special pixels in an integer tile of big-endian values.
+fn find_special_int(
+    tile_bytes: &[u8], bytepix: u32, blank: Option<i64>,
+) -> Option<&'static str> {
+    let blank = blank?;
+    tile_bytes.chunks_exact(bytepix as usize).any(|c| {
+        let value = match *c {
+            [a] => a as i64,
+            [a, b] => i16::from_be_bytes([a, b]) as i64,
+            [a, b, c, d] => i32::from_be_bytes([a, b, c, d]) as i64,
+            // HCOMPRESS_1 has no 8-byte pixels.
+            _ => return false,
+        };
+        value == blank
+    }).then_some("blank pixels")
+}
+
 // Encode one integer tile: run it through the chosen algorithm,
 // append the encoded bytes to `primary_heap`, return the row's
 // descriptor.  The float fields of TileRow stay at their defaults
@@ -176,6 +233,9 @@ fn encode_tile_int(
         scale: ctx.hcompress_scale,
         gzip_level: ctx.gzip_level,
     };
+    check_special_pixels(ctx.algorithm, ctx.hcompress_scale, || {
+        find_special_int(tile_bytes, ctx.bytepix, ctx.blank)
+    })?;
     let encoded = crate::zimage::encode_tile_from_bytes(
         ctx.algorithm, tile_bytes, ctx.bytepix, n_pixels,
         ctx.zbitpix, encode_params,
@@ -247,6 +307,9 @@ fn encode_tile_float(
         // Quantized successfully — encode the i32 stream through
         // the chosen algorithm (acts as if the input were a 32-bit
         // integer image).
+        check_special_pixels(ctx.algorithm, ctx.hcompress_scale, || {
+            find_special_quantized(&qt.idata)
+        })?;
         let mut i32_be: Vec<u8> = Vec::with_capacity(n_pixels * 4);
         for &v in &qt.idata {
             i32_be.extend_from_slice(&v.to_be_bytes());
@@ -375,6 +438,9 @@ fn encode_quant_boundary_tile(
             )
         }
         .map_err(PyValueError::new_err)?;
+        check_special_pixels(algorithm, hcompress_scale, || {
+            find_special_quantized(&i32_stream)
+        })?;
         let mut i32_be: Vec<u8> = Vec::with_capacity(i32_stream.len() * 4);
         for &v in &i32_stream {
             i32_be.extend_from_slice(&v.to_be_bytes());
@@ -528,7 +594,7 @@ pub(crate) fn write_compressed_image_data(
 
     // ----- MaskedArray entry -----
     // If `data` is a numpy.ma.MaskedArray, fill masked positions
-    // with the appropriate sentinel (NaN for float HDUs; ZBLANK
+    // with the appropriate sentinel (NaN for float HDUs; BLANK
     // from the header for integer HDUs).  No-op for plain ndarrays.
     let unmasked =
         crate::hdu_image::unwrap_masked_input(py, data, cards, true)?;
@@ -654,6 +720,7 @@ pub(crate) fn write_compressed_image_data(
             inner_byte_width,
             blocksize: blocksize_opt.unwrap_or(32),
             hcompress_scale,
+            blank: crate::hdu_image::compressed_blank(cards),
             gzip_level,
         })
     } else {
@@ -1222,6 +1289,7 @@ pub(crate) fn extend_compressed_image_data(
         inner_byte_width,
         blocksize,
         hcompress_scale,
+        blank: crate::hdu_image::compressed_blank(cards),
         gzip_level,
     };
     let be_dtype = match zbitpix {
@@ -2097,6 +2165,7 @@ pub(crate) fn setitem_compressed_image(
         inner_byte_width,
         blocksize,
         hcompress_scale,
+        blank: crate::hdu_image::compressed_blank(cards),
         gzip_level,
     };
     let be_dtype = match zbitpix {

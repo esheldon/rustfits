@@ -46,6 +46,13 @@
   cells in compressed tables.
 - Reading a compressed table after a second `write()` through the same
   handle could return the old data.  The file itself was correct.
+- Writing NaN or blank pixels with lossy HCOMPRESS (`scale` above 1) now
+  raises an error, as do zeros with `dither2`.  Before, many of them were
+  read back as ordinary numbers.  fitsio has the same problem.
+- `blank=` on compressed integer images now writes `BLANK`, as the FITS
+  standard says, instead of `ZBLANK`, which `funpack` drops.  Reading
+  accepts both, so `read(mask_blank=True)` now also works for files from
+  `fpack`.  Earlier versions don't mask blank pixels in the new files.
 - `verify_checksum()` returned False for intact images compressed with
   `fpack`, and for some tables.  It now recovers the original header, as
   `funpack` does.  `add_checksum()` on compressed HDUs now covers the

@@ -800,7 +800,7 @@ fn data_section_padded(data_size: u64) -> u64 {
     }
 }
 
-// Convert a user-supplied BLANK/ZBLANK value from PHYSICAL space
+// Convert a user-supplied BLANK value from PHYSICAL space
 // (the user's dtype) to STORED space (the on-disk BITPIX).  For
 // plain integer dtypes (no unsigned trick) physical == stored and
 // this is the identity.  For unsigned-trick dtypes
@@ -1724,11 +1724,10 @@ impl FITS {
             };
             cards.push(bz_card);
         }
-        // ZBLANK sentinel for "missing" integer pixels.  Same physical
-        // → stored transform as the uncompressed path.  Per the FITS
-        // Tile Compression Convention, ZBLANK replaces BLANK for
-        // compressed integer images; the stored value is in the
-        // signed-BITPIX (i.e., post-XOR) integer space.  Reject on
+        // BLANK sentinel for "missing" integer pixels, the same as in
+        // the uncompressed path.  The FITS standard says to use BLANK
+        // here, not ZBLANK, and funpack drops ZBLANK.  (Through 0.1.9
+        // we wrote ZBLANK; see `compressed_blank`.)  Reject on
         // quantized float — those HDUs already emit their own ZBLANK
         // (cfitsio NaN sentinel) and the user shouldn't override it.
         if let Some(b) = blank {
@@ -1744,7 +1743,7 @@ impl FITS {
             }
             let stored = physical_blank_to_stored(b, bitpix, bzero)?;
             cards.push(card_int(
-                "ZBLANK", stored,
+                "BLANK", stored,
                 "integer sentinel for blank pixels"));
         }
         cards.push(pad_to_card("END"));
@@ -2486,8 +2485,7 @@ impl FITS {
     ///     stored losslessly, which only ``Gzip1`` and ``Gzip2``
     ///     support.
     /// blank : int, optional
-    ///     Sentinel value for masked pixels (emits ``BLANK`` for
-    ///     uncompressed, ``ZBLANK`` for compressed integer HDUs).
+    ///     Sentinel value for masked pixels (emits ``BLANK``).
     ///     Only valid for integer dtypes; float HDUs use NaN.
     ///
     /// Raises

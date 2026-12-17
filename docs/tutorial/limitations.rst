@@ -38,8 +38,8 @@ BLANK / MaskedArray, BSCALE/BZERO, unsigned-int trick) is
 feature-complete for both uncompressed and tile-compressed HDUs.
 One narrow gap:
 
-* **Per-tile ZBLANK column** *(not yet)* — header-level ZBLANK on
-  compressed integer images is supported.  The convention also
+* **Per-tile ZBLANK column** *(not yet)* — a blank value in the header
+  of compressed integer images is supported.  The convention also
   allows a per-tile *column*-form ZBLANK; rustfits doesn't read
   it.  Rare in practice — cfitsio typically emits the header
   form even for DITHER_2.

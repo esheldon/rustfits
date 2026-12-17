@@ -410,6 +410,11 @@ impl Plio1 {
 /// reduces block artifacts — has no effect at `scale <= 1` since
 /// nothing is quantized).  Tiles must be 2-D; 1-D and 3-D images
 /// are rejected at create time.
+///
+/// With `scale` above 1, writing raises `ValueError` if the image has
+/// pixels stored as a special value, because they could be read back
+/// as ordinary numbers: NaN, blank integers (`blank=`), or zeros with
+/// ``Quantize(method="dither2")``.
 #[pyclass(from_py_object)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Hcompress1 {
