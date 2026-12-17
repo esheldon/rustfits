@@ -21,7 +21,8 @@ use crate::hdu_table::set_pcount_in_cards;
 
 use super::hdu::TileCache;
 use super::meta::{
-    build_quant_context, compute_n_tiles, find_data_columns,
+    build_quant_context, check_rice_bytepix_writable, compute_n_tiles,
+    find_data_columns,
     parse_compressed_image_shape, parse_hcompress_scale, parse_rice_params,
     parse_tile_shape, tform_vla_inner_byte_width, zbitpix_to_native_dtype,
 };
@@ -466,6 +467,7 @@ pub(crate) fn write_compressed_image_data(
         ))?;
     let algorithm = crate::zimage::parse_algorithm(&zcmptype)?;
     let (zbitpix, image_shape) = parse_compressed_image_shape(cards)?;
+    check_rice_bytepix_writable(cards, algorithm, zbitpix)?;
 
     // GZIP compression level (write-only param not recoverable
     // from the on-disk file).  When the user passed Gzip1/Gzip2
@@ -581,7 +583,7 @@ pub(crate) fn write_compressed_image_data(
     // SCALE.  Both keys are emitted by create_compressed_image_hdu_impl
     // so they're present on rustfits-written files; defaults match
     // cfitsio when absent (32 / 0 = lossless).
-    let (blocksize_opt, _bytepix_header_opt) = parse_rice_params(cards);
+    let (blocksize_opt, _) = parse_rice_params(cards);
     let hcompress_scale = parse_hcompress_scale(cards);
 
     // ----- detect unquantized-float mode -----
@@ -1035,6 +1037,7 @@ pub(crate) fn extend_compressed_image_data(
     })?;
     let algorithm = crate::zimage::parse_algorithm(&zcmptype)?;
     let (zbitpix, old_image_shape) = parse_compressed_image_shape(cards)?;
+    check_rice_bytepix_writable(cards, algorithm, zbitpix)?;
     if old_image_shape.is_empty() {
         return Err(PyValueError::new_err(
             "compressed HDU has ZNAXIS=0 (no image data)",
@@ -1974,6 +1977,7 @@ pub(crate) fn setitem_compressed_image(
     })?;
     let algorithm = crate::zimage::parse_algorithm(&zcmptype)?;
     let (zbitpix, image_shape) = parse_compressed_image_shape(cards)?;
+    check_rice_bytepix_writable(cards, algorithm, zbitpix)?;
     if image_shape.is_empty() {
         return Err(PyValueError::new_err(
             "compressed HDU has ZNAXIS=0 (no image data)",

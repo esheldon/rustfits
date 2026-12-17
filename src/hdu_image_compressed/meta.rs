@@ -3,7 +3,7 @@
 // quant-context build, TFORM helpers, and compression-config rebuild.
 
 use pyo3::prelude::*;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 
 use crate::common::{
     parse_keyword, parse_string_keyword,
@@ -195,7 +195,7 @@ pub(crate) fn parse_compressed_image_meta(cards: &[String]) -> PyResult<Compress
         ));
     }
     let stored_zbitpix: i32 = if zbitpix < 0 { 32 } else { zbitpix };
-    let default_bytepix: u32 = match stored_zbitpix {
+    let pixel_width: u32 = match stored_zbitpix {
         8 => 1, 16 => 2, 32 => 4, 64 => 8,
         _ => return Err(PyValueError::new_err(format!(
             "unsupported ZBITPIX {}", zbitpix
@@ -203,6 +203,12 @@ pub(crate) fn parse_compressed_image_meta(cards: &[String]) -> PyResult<Compress
     };
     let (blocksize, bytepix_from_header) = parse_rice_params(cards);
     let blocksize = blocksize.unwrap_or(32);
+    // An absent BYTEPIX means the standard's fixed default for RICE;
+    // the other algorithms always work at the image's pixel width.
+    let default_bytepix = match algorithm {
+        CompressionAlgorithm::Rice1 => RICE_DEFAULT_BYTEPIX,
+        _ => pixel_width,
+    };
     let bytepix = bytepix_from_header.unwrap_or(default_bytepix);
     let smooth = parse_hcompress_smooth(cards);
     let naxis1 = parse_keyword(cards, "NAXIS1")
@@ -442,7 +448,7 @@ fn tform_is_q_descriptor(tform: &str) -> bool {
 
 // Walk ZNAMEn/ZVALn pairs to extract the BLOCKSIZE and BYTEPIX
 // values used by the RICE encoder.  Either may be absent; the
-// caller substitutes defaults (32 / ZBITPIX/8).
+// caller substitutes defaults (32 / RICE_DEFAULT_BYTEPIX).
 pub(crate) fn parse_rice_params(header: &[String]) -> (Option<u32>, Option<u32>) {
     let mut blocksize: Option<u32> = None;
     let mut bytepix: Option<u32> = None;
@@ -469,6 +475,41 @@ pub(crate) fn parse_rice_params(header: &[String]) -> (Option<u32>, Option<u32>)
         }
     }
     (blocksize, bytepix)
+}
+
+// Width of the RICE stream when the header has no BYTEPIX card.
+// FITS 4.0 Table 37 fixes this at 4 whatever ZBITPIX is; cfitsio
+// does the same.
+const RICE_DEFAULT_BYTEPIX: u32 = 4;
+
+// Refuse to write into a RICE_1 image whose stream width (BYTEPIX)
+// differs from its pixel width.  The read path handles that layout,
+// but the write paths encode at the pixel width, so the new tiles
+// would contradict the header and no reader could decode them.  Call
+// before touching any bytes.
+pub(crate) fn check_rice_bytepix_writable(
+    cards: &[String],
+    algorithm: CompressionAlgorithm,
+    zbitpix: i32,
+) -> PyResult<()> {
+    if !matches!(algorithm, CompressionAlgorithm::Rice1) {
+        return Ok(());
+    }
+    // Floats are quantized to i32 before encoding.
+    let pixel_width =
+        if zbitpix < 0 { 4 } else { zbitpix.unsigned_abs() / 8 };
+    let (_, bytepix) = parse_rice_params(cards);
+    let stream_width = bytepix.unwrap_or(RICE_DEFAULT_BYTEPIX);
+    if stream_width != pixel_width {
+        return Err(PyNotImplementedError::new_err(format!(
+            "can't write into this RICE_1 image: its stream uses \
+             {}-byte pixels (BYTEPIX) but the image has {}-byte pixels \
+             (ZBITPIX={}).  Reading is supported; to modify the data, \
+             read it and write a new image.",
+            stream_width, pixel_width, zbitpix
+        )));
+    }
+    Ok(())
 }
 
 // Walk ZNAMEn/ZVALn pairs to extract the HCOMPRESS_1 SCALE value.

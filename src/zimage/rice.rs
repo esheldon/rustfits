@@ -26,13 +26,16 @@
 //      2    |  16  |   4    |  14
 //      4    |  32  |   5    |  25
 //
-// BYTEPIX=8 is not supported in either direction.  cfitsio has no
+// BYTEPIX=8 is permitted by the standard (FITS 4.0 Table 37) but not
+// supported here in either direction.  cfitsio has no
 // 8-byte RICE encoder or decoder (ricecomp.c stops at `int`), fitsio
 // refuses the write, and astropy always emits a 4-byte stream for
 // int64 input (7.x: ZBITPIX=64 + BYTEPIX=4, widened on read — handled
 // below; 8.x: converts the image to 32-bit).  rustfits carried a
 // speculative 8-byte decoder until 2026-12; it was removed because
-// no tool could produce a stream to verify it against.
+// no tool could produce a stream to verify it against.  Adding it
+// properly (read + write) is a low-priority TODO; see
+// docs/internal/zimage.md.
 
 use pyo3::prelude::*;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
@@ -44,11 +47,8 @@ fn rice_params(bytepix: u32) -> PyResult<(u32, u32, u32)> {
         2 => Ok((16, 4, 14)),
         4 => Ok((32, 5, 25)),
         8 => Err(PyValueError::new_err(
-            "unsupported RICE BYTEPIX 8: RICE_1 is defined for 1-, 2- \
-             and 4-byte pixels only, and no FITS writer (cfitsio, \
-             fitsio, astropy) produces 8-byte RICE streams.  A 64-bit \
-             image that does carry a RICE stream has ZBITPIX=64 with \
-             BYTEPIX=4."
+            "unsupported RICE BYTEPIX 8: the FITS standard permits \
+             8-byte RICE pixels, but rustfits only supports 1, 2 and 4"
         )),
         _ => Err(PyValueError::new_err(format!(
             "unsupported RICE BYTEPIX {} (must be 1, 2, or 4)",
@@ -677,9 +677,9 @@ mod tests {
         assert_eq!(out.len(), 4);
     }
 
-    // BYTEPIX=8 has no defined RICE stream (see the note at the top
-    // of the file): decode must refuse it up front, whatever the
-    // bytes are, and the encoder must keep refusing it too.
+    // BYTEPIX=8 is legal FITS but unsupported (see the note at the
+    // top of the file): both directions must refuse it up front
+    // rather than produce or return garbage.
     #[test]
     fn bytepix_8_rejected_on_decode_and_encode() {
         assert!(decode_rice(&[0u8; 64], 4, 8, 32, 64).is_err());
