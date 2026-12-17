@@ -14,8 +14,9 @@ use crate::common::{
     shift_file_tail_and_update_offsets,
     FileHandle, FileLayout, HduOffsets, TaintFlag, BLOCK_SIZE,
 };
+use crate::header::rewrite_header_to_disk;
 use crate::hdu_image::{
-    normalize_slice_key, serialize_header_to_disk_bytes,
+    normalize_slice_key,
 };
 use crate::hdu_table::set_pcount_in_cards;
 
@@ -935,27 +936,10 @@ pub(crate) fn write_compressed_image_data(
     let pcount = crate::hdu_table::pcount_after_write(
         &new_cards, total_heap_bytes);
     set_pcount_in_cards(&mut new_cards, pcount);
-    {
-        let mut g = lock_file(file_handle)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        // header_offset stays valid; PCOUNT rewrite doesn't change
-        // the header block count.
-        let header_offset = offsets.header_offset();
-        f.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&header_bytes).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "PCOUNT header write failed: {}; close + reopen", e))
-        })?;
-        f.flush().map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "PCOUNT header flush failed: {}; close + reopen", e))
-        })?;
-    }
+    rewrite_header_to_disk(
+        file_handle, offsets, layout,
+        &new_cards, tainted,
+    )?;
     cards_guard.commit(new_cards);
 
     // Any tiles cached from earlier reads are now stale.
@@ -1793,30 +1777,10 @@ pub(crate) fn extend_compressed_image_data(
     let znaxis = naxis;
     let zaxis_key = format!("ZNAXIS{}", znaxis);
     update_int_card(&mut new_cards, &zaxis_key, new_naxis0 as i64);
-    {
-        let mut g = lock_file(file_handle)?;
-        let f = g
-            .as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        let header_offset = offsets.header_offset();
-        f.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&header_bytes).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed extend: header write failed: {}; close + reopen",
-                e
-            ))
-        })?;
-        f.flush().map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed extend: header flush failed: {}; close + reopen",
-                e
-            ))
-        })?;
-    }
+    rewrite_header_to_disk(
+        file_handle, offsets, layout,
+        &new_cards, tainted,
+    )?;
     cards_guard.commit(new_cards);
 
     // Boundary tiles' content changed (and any cached new tiles
@@ -2510,30 +2474,10 @@ pub(crate) fn setitem_compressed_image(
     );
     let mut new_cards = cards_guard.clone_cards();
     set_pcount_in_cards(&mut new_cards, new_pcount);
-    {
-        let mut g = lock_file(file_handle)?;
-        let f = g
-            .as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        let header_offset = offsets.header_offset();
-        f.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&header_bytes).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed __setitem__: header write: {}; close + reopen",
-                e
-            ))
-        })?;
-        f.flush().map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed __setitem__: header flush: {}; close + reopen",
-                e
-            ))
-        })?;
-    }
+    rewrite_header_to_disk(
+        file_handle, offsets, layout,
+        &new_cards, tainted,
+    )?;
     cards_guard.commit(new_cards);
 
     // Modified tiles are now stale in the cache.

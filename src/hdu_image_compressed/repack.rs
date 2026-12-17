@@ -12,7 +12,7 @@ use crate::common::{
     stream_copy_in_file, write_data_fill,
 };
 use crate::hdu::HDU;
-use crate::hdu_image::serialize_header_to_disk_bytes;
+use crate::header::rewrite_header_to_disk;
 use crate::hdu_table::set_pcount_in_cards;
 
 use super::hdu::TileCache;
@@ -329,25 +329,10 @@ pub(crate) fn repack_compressed_heap(
     let cards_guard = super_.cards_write_lock()?;
     let mut new_cards = cards_guard.clone_cards();
     set_pcount_in_cards(&mut new_cards, new_pcount);
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        let header_offset = data_offset - header_bytes.len() as u64;
-        f.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&header_bytes).map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "repack: PCOUNT header write: {}; close + reopen", e))
-        })?;
-        f.flush().map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "repack: PCOUNT header flush: {}; close + reopen", e))
-        })?;
-    }
+    rewrite_header_to_disk(
+        &super_.file, &super_.offsets, &super_.layout,
+        &new_cards, &super_.tainted,
+    )?;
     cards_guard.commit(new_cards);
     cache.clear();
     Ok(())

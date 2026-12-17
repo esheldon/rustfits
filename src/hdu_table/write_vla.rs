@@ -16,8 +16,8 @@ use crate::common::{
     FileHandle, RawBuffer, Storage,
 };
 use crate::hdu::HDU;
-use crate::hdu_image::{round_up_to_block, serialize_header_to_disk_bytes};
-use crate::header::card_int;
+use crate::hdu_image::round_up_to_block;
+use crate::header::{card_int, rewrite_header_to_disk};
 
 use super::columns::{
     bytes_per_element, byteswap_unit, parse_columns, Column,
@@ -886,25 +886,10 @@ pub(crate) fn write_vla_aware(
             &mut new_cards, col_idx + 1, desc, max_bits,
         );
     }
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        let header_offset = data_offset - header_bytes.len() as u64;
-        f.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&header_bytes).map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "PCOUNT header write failed: {}; close + reopen", e))
-        })?;
-        f.flush().map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "PCOUNT header flush failed: {}; close + reopen", e))
-        })?;
-    }
+    rewrite_header_to_disk(
+        &super_.file, &super_.offsets, &super_.layout,
+        &new_cards, &super_.tainted,
+    )?;
     cards_guard.commit(new_cards);
     Ok(())
 }
@@ -1069,25 +1054,10 @@ pub(crate) fn append_vla_aware(
         .ok_or_else(|| PyValueError::new_err("header missing NAXIS2"))?;
     new_cards[naxis2_idx] = naxis2_card.trim_end().to_string();
     set_pcount_in_cards(&mut new_cards, new_pcount);
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        let header_offset = data_offset - header_bytes.len() as u64;
-        f.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&header_bytes).map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "header write failed during VLA append: {}", e))
-        })?;
-        f.flush().map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "header flush failed during VLA append: {}", e))
-        })?;
-    }
+    rewrite_header_to_disk(
+        &super_.file, &super_.offsets, &super_.layout,
+        &new_cards, &super_.tainted,
+    )?;
     cards_guard.commit(new_cards);
     Ok(())
 }
@@ -1391,27 +1361,10 @@ pub(crate) fn repack_table_heap(super_: &HDU) -> PyResult<()> {
     let cards_guard = super_.cards_write_lock()?;
     let mut new_cards = cards_guard.clone_cards();
     set_pcount_in_cards(&mut new_cards, new_pcount);
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let header_bytes = serialize_header_to_disk_bytes(&new_cards);
-        let header_offset = data_offset - header_bytes.len() as u64;
-        f.seek(SeekFrom::Start(header_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&header_bytes).map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "repack: PCOUNT header write failed: {}; close + reopen",
-                e))
-        })?;
-        f.flush().map_err(|e| {
-            super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "repack: PCOUNT header flush failed: {}; close + reopen",
-                e))
-        })?;
-    }
+    rewrite_header_to_disk(
+        &super_.file, &super_.offsets, &super_.layout,
+        &new_cards, &super_.tainted,
+    )?;
     cards_guard.commit(new_cards);
     Ok(())
 }
