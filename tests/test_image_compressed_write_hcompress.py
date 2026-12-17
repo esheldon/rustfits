@@ -657,3 +657,34 @@ def test_start_kwarg_rejected():
             data = _data((16, 16), "i4")
             with pytest.raises(NotImplementedError, match="start="):
                 f[1].write(data, start=[0, 0])
+
+
+@pytest.mark.parametrize("dtype", ["u1", "i1", "i2", "u2", "i4", "u4"])
+@pytest.mark.parametrize("smooth", [False, True])
+def test_lossy_pixels_at_limits_do_not_wrap(dtype, smooth):
+    """
+    Pixels at the limits of the type can decode to values beyond them.
+    They must be clipped, not wrapped around to the other limit.
+    """
+    info = np.iinfo(dtype)
+    rng = np.random.default_rng(1)
+    high = rng.random((32, 32)) < 0.5
+    data = np.where(high, info.max, info.min).astype(dtype)
+    scale = 20
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits.fz")
+        with rustfits.FITS(fname, "w+") as f:
+            f.write_image(
+                data,
+                compress=rustfits.Hcompress1(
+                    tile_shape=(32, 32), scale=scale, smooth=smooth
+                ),
+            )
+            same_handle = f[-1].read()
+        with rustfits.FITS(fname) as f:
+            out = f[-1].read()
+    np.testing.assert_array_equal(out, same_handle)
+    assert out.dtype == data.dtype
+    assert (out != data).any()
+    error = np.abs(out.astype("f8") - data.astype("f8"))
+    assert error.max() < 5 * scale

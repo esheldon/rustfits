@@ -453,3 +453,31 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_small_buffer_random_chunks(seed):
+    """
+    A full buffer is written up to a tile boundary, which often splits
+    one of the arrays in it.  No rows may be lost or reordered.
+    """
+    rng = np.random.default_rng(seed)
+    n_start, tile_rows = (int(n) for n in rng.integers(1, 12, size=2))
+    sizes = rng.integers(1, 25, size=8)
+    edges = n_start + np.cumsum([0, *sizes])
+    data = _seq((int(edges[-1]), 5), "i4")
+    with tempfile.TemporaryDirectory() as tmp:
+        fn = os.path.join(tmp, "t.fits.fz")
+        with rustfits.FITS(fn, "w+") as f:
+            f.write_image(
+                data[:n_start],
+                compress=rustfits.Rice1(tile_shape=(tile_rows, 5)),
+            )
+            hdu = f[1]
+            hdu._set_pending_cap_for_testing(int(rng.integers(1, 600)))
+            with hdu.extending():
+                for start, end in zip(edges[:-1], edges[1:]):
+                    hdu.extend(data[start:end])
+            np.testing.assert_array_equal(hdu.read(), data)
+        with rustfits.FITS(fn) as f:
+            np.testing.assert_array_equal(f[1].read(), data)

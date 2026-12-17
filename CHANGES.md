@@ -12,6 +12,15 @@
   moving `END` to the last card of the space the header had before.
   Deleting cards now leaves free space in the header, as cfitsio does,
   and new keys reuse it.
+- Float images were compressed with a coarser step than `quantize`
+  asked for, because the noise in each tile was overestimated.  The
+  effect is large only for small tiles: the rounding error was 3 times
+  larger than fitsio's for 10x10 tiles, 2.5% for 100x100 and 0.1% for
+  the default tiles on a 2048-pixel-wide image.  The steps now match
+  fitsio's.
+- With lossy HCOMPRESS, integer pixels near the limits of their type
+  could wrap around when read, for example from 0 to 255.  They are now
+  clipped.
 - Calling `write()` a second time on a compressed image, a compressed
   table or a table with variable-length columns could leave a file that
   can't be opened, if the new data took less space than the old.  All

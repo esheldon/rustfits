@@ -583,3 +583,38 @@ def test_table_compressed_checksum_refresh_after_setitem():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-x"])
+
+
+@pytest.mark.skipif(shutil.which("fpack") is None, reason="needs fpack")
+def test_fpack_vla_with_unused_heap_space():
+    """
+    fpack keeps the original heap positions, so there can be gaps
+    between cells.  They count as zeros in the checksum.
+    """
+    dtype = np.dtype([("id", "i4"), ("v", "O")])
+    data = np.zeros(10, dtype=dtype)
+    data["id"] = np.arange(10)
+    for i in range(10):
+        # Assigning a longer cell below leaves this one's space unused,
+        # and zeros there are what the checksum assumes.
+        value = 0 if i in (3, 4, 9) else i + 1
+        data["v"][i] = np.full(50 + i, value, dtype="i4")
+    with tempfile.TemporaryDirectory() as td:
+        fname = os.path.join(td, "t.fits")
+        with rustfits.FITS(fname, "w+") as f:
+            f.create_table_hdu(dtype, nrows=10, var_dtypes={"v": "i4"})
+            f[1].write(data)
+            for i in (3, 4, 9):
+                data["v"][i] = np.arange(200, dtype="i4")
+                f[1]["v"][i] = data["v"][i]
+            f[1].add_checksum()
+            datasum = f[1].header["DATASUM"]
+        subprocess.run(
+            ["fpack", "-table", fname], check=True, capture_output=True
+        )
+        with rustfits.FITS(fname + ".fz") as f:
+            assert type(f[1]).__name__ == "CompressedTableHDU"
+            for cell, expected in zip(f[1].read()["v"], data["v"]):
+                np.testing.assert_array_equal(cell, expected)
+            assert f[1].header["ZDATASUM"] == datasum
+            assert f[1].verify_datasum()

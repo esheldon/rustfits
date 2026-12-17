@@ -209,6 +209,31 @@ Everything else is documented inline at the cited locations.
   bug.  GZIP i8 refusal is the more file-able "cfitsio could
   support this" item.
 
+### 14. Noise estimate uses the wrong count for `differences2`
+
+- **Trigger:** compressing a float image where a tile has three or more
+  equal pixels in a row, but also enough other pixels to measure noise.
+- **Symptom:** `FnNoise5_float` / `_double` (`quantize.c`) take the
+  median of `differences2` with `quick_select(differences2, nvals)`.
+  The array has only `nvals2` values, which is smaller in this case, so
+  the rest are leftovers from an earlier row or uninitialized memory.
+  The quantization step can come out wrong, but the file is valid.
+- **Documented:** here only.  `noise5_f32` / `noise5_f64` in
+  `src/zimage/quantize.rs` use the right count, so our output differs
+  from cfitsio's for such tiles.
+- **Upstream status:** not filed.
+
+### 15. HCOMPRESS overflow at the limits of the pixel type
+
+- **Trigger:** reading a lossy HCOMPRESS image with pixels near the
+  limits of the type.  They can decode to values beyond the limits.
+- **Symptom:** fitsio raises an error for `u1` and `u2`, and `i4` / `u4`
+  wrap around to the other limit.  `i2` is clipped.  astropy wraps `u1`,
+  `i2` and `i4`.
+- **Workaround:** rustfits clips them all (`cast_i32_to_target_bytes` /
+  `cast_i64_to_target_bytes` in `src/zimage/hcompress.rs`).
+- **Upstream status:** not filed.
+
 ---
 
 ## fitsio (Python wrapper)

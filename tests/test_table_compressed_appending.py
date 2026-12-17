@@ -382,3 +382,53 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("variable", [False, True])
+@pytest.mark.parametrize("seed", range(20))
+def test_small_buffer_random_chunks(seed, variable):
+    """
+    A full buffer is written up to a tile boundary, which often splits
+    one of the arrays in it.  No rows may be lost or reordered.
+    """
+    rng = np.random.default_rng(seed)
+    n_start = int(rng.integers(0, 12))
+    edges = n_start + np.cumsum([0, *rng.integers(1, 25, size=8)])
+    n = int(edges[-1])
+    other = ("v", "O") if variable else ("b", "f8", (2,))
+    data = np.zeros(n, dtype=[("a", "i4"), other])
+    data["a"] = np.arange(n)
+    if variable:
+        for i in range(n):
+            data["v"][i] = np.arange(i, i + rng.integers(0, 6), dtype="i4")
+    else:
+        data["b"] = np.arange(2 * n).reshape(n, 2)
+
+    def check(hdu):
+        got = hdu.read()
+        np.testing.assert_array_equal(got["a"], data["a"])
+        name = other[0]
+        assert len(got[name]) == n
+        for cell, expected in zip(got[name], data[name]):
+            np.testing.assert_array_equal(cell, expected)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fn = os.path.join(tmp, "t.fits.fz")
+        with rustfits.FITS(fn, "w+") as f:
+            f.create_table_hdu(
+                data.dtype,
+                nrows=0,
+                compress=True,
+                ztilelen=int(rng.integers(1, 9)),
+                var_dtypes={"v": "i4"} if variable else None,
+            )
+            hdu = f[1]
+            if n_start:
+                hdu.append(data[:n_start])
+            hdu._set_pending_cap_for_testing(int(rng.integers(1, 600)))
+            with hdu.appending():
+                for start, end in zip(edges[:-1], edges[1:]):
+                    hdu.append(data[start:end])
+            check(hdu)
+        with rustfits.FITS(fn) as f:
+            check(f[1])
