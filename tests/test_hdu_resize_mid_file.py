@@ -26,35 +26,9 @@ import numpy as np
 import pytest
 
 import rustfits
+from layout_checks import BLOCK, assert_same, hdu_extents
 
-BLOCK = 2880
 NROWS = 40
-
-
-# ----------------------- comparing data -----------------------------
-
-
-def _assert_same(got, expected, rtol=0):
-    """
-    Equality that also handles Object (variable-length) columns.
-
-    `got` is indexed by column name and never converted as a whole:
-    converting an astropy table exposes its raw on-disk records.
-    """
-    if expected.dtype.names is None:
-        np.testing.assert_array_equal(got, expected)
-        return
-    assert len(got) == len(expected)
-    names = [n.lower() for n in got.dtype.names]
-    assert names == [n.lower() for n in expected.dtype.names]
-    for gname, ename in zip(got.dtype.names, expected.dtype.names):
-        if expected[ename].dtype == object:
-            for a, b in zip(got[gname], expected[ename]):
-                np.testing.assert_array_equal(a, b)
-        else:
-            np.testing.assert_allclose(
-                got[gname], expected[ename], rtol=rtol, atol=0
-            )
 
 
 # ----------------------- test data ----------------------------------
@@ -424,50 +398,6 @@ def _write_neighbours(fits, names):
             fits.write_image(data, extname=name)
 
 
-def _extents(raw):
-    """
-    (start, end) of every HDU, worked out from the header cards alone
-    so that the check doesn't rely on any library's bookkeeping.  Also
-    checks the fill after the data: spaces for ASCII tables, zeros for
-    everything else.
-    """
-    out = []
-    pos = 0
-    while pos < len(raw):
-        start = pos
-        cards = {}
-        done = False
-        while not done:
-            block = raw[pos : pos + BLOCK]
-            assert len(block) == BLOCK, "truncated header"
-            pos += BLOCK
-            for i in range(0, BLOCK, 80):
-                card = block[i : i + 80].decode("ascii")
-                key = card[:8].strip()
-                if key == "END":
-                    done = True
-                    break
-                if card[8:10] == "= ":
-                    cards.setdefault(key, card[10:].split("/")[0].strip())
-        assert "SIMPLE" in cards or "XTENSION" in cards
-        naxis = int(cards["NAXIS"])
-        nbytes = 0
-        if naxis:
-            nbytes = abs(int(cards["BITPIX"])) // 8
-            npix = 1
-            for i in range(naxis):
-                npix *= int(cards[f"NAXIS{i + 1}"])
-            nbytes *= npix + int(cards.get("PCOUNT", 0))
-        data_end = pos + nbytes
-        pos += -(-nbytes // BLOCK) * BLOCK
-        assert pos <= len(raw), "data section runs past the end of file"
-        is_ascii = cards.get("XTENSION", "").strip("' ") == "TABLE"
-        fill = b" " if is_ascii else b"\0"
-        assert raw[data_end:pos] == fill * (pos - data_end)
-        out.append((start, pos))
-    return out
-
-
 def _read_bytes(fname):
     with open(fname, "rb") as fobj:
         return fobj.read()
@@ -487,7 +417,7 @@ def _check_other_readers(fname, expected, after, compressed_table):
     else:
         with astropy_fits.open(fname, memmap=False) as hdus:
             for name, data in others.items():
-                _assert_same(hdus[name].data, data)
+                assert_same(hdus[name].data, data)
 
     try:
         import fitsio
@@ -501,7 +431,7 @@ def _check_other_readers(fname, expected, after, compressed_table):
                 rtol = (
                     1e-14 if hdus[name].get_exttype() == ("ASCII_TBL") else 0
                 )
-                _assert_same(hdus[name].read(), data, rtol=rtol)
+                assert_same(hdus[name].read(), data, rtol=rtol)
 
 
 @pytest.mark.parametrize("last", [False, True], ids=["middle", "last"])
@@ -516,7 +446,7 @@ def test_resize(case, last):
             create(fits)
             _write_neighbours(fits, after)
         raw0 = _read_bytes(fname)
-        ext0 = _extents(raw0)
+        ext0 = hdu_extents(raw0)
         index = 2  # empty primary, "before", then the target
 
         with rustfits.FITS(fname, "r+") as fits:
@@ -524,12 +454,12 @@ def test_resize(case, last):
             target = fits["target"]
             handles = {name: fits[name] for name in ["before"] + after}
             expected = resize(target)
-            _assert_same(target.read(), expected)
+            assert_same(target.read(), expected)
             for name, hdu in handles.items():
-                _assert_same(hdu.read(), NEIGHBOURS[name])
+                assert_same(hdu.read(), NEIGHBOURS[name])
 
         raw1 = _read_bytes(fname)
-        ext1 = _extents(raw1)
+        ext1 = hdu_extents(raw1)
         assert len(ext1) == len(ext0)
 
         change = len(raw1) - len(raw0)
@@ -545,9 +475,9 @@ def test_resize(case, last):
         assert raw1[end0 + change :] == raw0[end0:]
 
         with rustfits.FITS(fname) as fits:
-            _assert_same(fits["target"].read(), expected)
+            assert_same(fits["target"].read(), expected)
             for name in ["before"] + after:
-                _assert_same(fits[name].read(), NEIGHBOURS[name])
+                assert_same(fits[name].read(), NEIGHBOURS[name])
 
         _check_other_readers(fname, expected, after, case.startswith("ztable"))
 
@@ -595,9 +525,9 @@ def test_rewrite_with_smaller_data(make, last):
 
     def check(fits, pcount):
         assert fits["target"].header["PCOUNT"] == pcount
-        _assert_same(fits["target"].read(), small)
+        assert_same(fits["target"].read(), small)
         for name in ["before"] + after:
-            _assert_same(fits[name].read(), NEIGHBOURS[name])
+            assert_same(fits[name].read(), NEIGHBOURS[name])
 
     with tempfile.TemporaryDirectory() as tmp:
         fname = os.path.join(tmp, "t.fits")
@@ -611,13 +541,13 @@ def test_rewrite_with_smaller_data(make, last):
         with rustfits.FITS(fname) as fits:
             pcount = fits["target"].header["PCOUNT"]
         raw0 = _read_bytes(fname)
-        ext0 = _extents(raw0)
+        ext0 = hdu_extents(raw0)
 
         with rustfits.FITS(fname, "r+") as fits:
             fits["target"].write(small)
             check(fits, pcount)
         raw1 = _read_bytes(fname)
-        assert _extents(raw1) == ext0
+        assert hdu_extents(raw1) == ext0
         assert raw1[: ext0[2][0]] == raw0[: ext0[2][0]]
         assert raw1[ext0[2][1] :] == raw0[ext0[2][1] :]
         with rustfits.FITS(fname) as fits:
@@ -632,7 +562,7 @@ def test_rewrite_with_smaller_data(make, last):
             check(fits, smaller)
         raw2 = _read_bytes(fname)
         assert len(raw2) < len(raw1)
-        assert len(_extents(raw2)) == len(ext0)
+        assert len(hdu_extents(raw2)) == len(ext0)
         with rustfits.FITS(fname) as fits:
             check(fits, smaller)
 
@@ -655,9 +585,9 @@ def test_unwritten_ascii_table_is_blank():
             check(fits["target"])
             _write_neighbours(fits, ["after_img"])
         raw = _read_bytes(fname)
-        start, end = _extents(raw)[1]
+        start, end = hdu_extents(raw)[1]
         # One header block, then nothing but spaces.
         assert raw[start + BLOCK : end] == b" " * (end - start - BLOCK)
         with rustfits.FITS(fname) as fits:
             check(fits["target"])
-            _assert_same(fits["after_img"].read(), NEIGHBOURS["after_img"])
+            assert_same(fits["after_img"].read(), NEIGHBOURS["after_img"])

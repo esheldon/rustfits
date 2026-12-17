@@ -1055,8 +1055,14 @@ fn collect_update_actions(
     Ok(actions)
 }
 
-// Rewrite the header on disk in place.  Cards are serialized to one or more
-// 2880-byte blocks.  If the cards no longer fit in the currently reserved
+// Rewrite the header on disk in place.  This is the only function that
+// writes the header of an existing HDU: the space reserved for a header can
+// be larger than its cards need, which code that works out the size from
+// the cards gets wrong.
+//
+// Cards are serialized to one or more 2880-byte blocks.  A header never gives
+// blocks back: if cards were deleted, the free space stays before END and is
+// reused by later additions, as in cfitsio.  If the cards no longer fit in the currently reserved
 // blocks, the file tail is shifted forward to make room (see the "grow path"
 // branch below) and self's offsets are bumped accordingly; after that the
 // normal write proceeds into the now-larger reserved region.  Offset state
@@ -1100,20 +1106,9 @@ pub(crate) fn rewrite_header_to_disk(
         header_block_count = needed_blocks;
     }
 
-    let target_bytes = (header_block_count * BLOCK_SIZE as u64) as usize;
-    let mut bytes = Vec::with_capacity(target_bytes);
-    for card in cards {
-        let mut padded = card.clone();
-        if padded.len() < CARD_SIZE {
-            padded.push_str(&" ".repeat(CARD_SIZE - padded.len()));
-        } else if padded.len() > CARD_SIZE {
-            padded.truncate(CARD_SIZE);
-        }
-        bytes.extend_from_slice(padded.as_bytes());
-    }
-    while bytes.len() < target_bytes {
-        bytes.push(b' ');
-    }
+    let bytes = crate::hdu_image::serialize_header_to_disk_bytes(
+        cards, header_block_count,
+    );
 
     let mut guard = lock_file(file_handle)?;
     let f = guard.as_mut().ok_or_else(|| PyIOError::new_err("file is closed"))?;

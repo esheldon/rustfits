@@ -4,6 +4,14 @@
 
 ### Bug fixes
 
+- Deleting header keys, deleting table columns or shortening a long
+  string value could leave a file that can't be read, because the header
+  then needed fewer 2880-byte blocks.  Deleting one key was enough if
+  the header had 37 cards, counting `END`.  All earlier versions are
+  affected.  The data in such files is intact: they can be repaired by
+  moving `END` to the last card of the space the header had before.
+  Deleting cards now leaves free space in the header, as cfitsio does,
+  and new keys reuse it.
 - Calling `write()` a second time on a compressed image, a compressed
   table or a table with variable-length columns could leave a file that
   can't be opened, if the new data took less space than the old.  All

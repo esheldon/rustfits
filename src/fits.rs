@@ -595,6 +595,14 @@ fn parse_hdus_from_file(
 
         let num_header_blocks =
             header_cards.len().div_ceil(CARDS_PER_BLOCK) as u64;
+        // Blank cards just before END are free space, not content.
+        // Dropping them here lets new cards reuse it.  The block count
+        // above still includes them.
+        let n_cards = header_cards.len() - 1;
+        let n_used = header_cards[..n_cards].iter()
+            .rposition(|c| !c.is_empty())
+            .map_or(0, |i| i + 1);
+        header_cards.drain(n_used..n_cards);
         let header_size = num_header_blocks * BLOCK_SIZE as u64;
         let header_offset = offset;
         let data_offset = offset + header_size;

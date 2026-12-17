@@ -337,7 +337,7 @@ pub(crate) fn compressed_add_checksum(
         &datasum_str,
         "0000000000000000",
     )?;
-    let synth_bytes = crate::hdu_image::serialize_header_to_disk_bytes(&synth_zero);
+    let synth_bytes = crate::hdu_image::serialize_header_to_disk_bytes(&synth_zero, 0);
     let hsum = crate::checksum::compute_checksum_bytes(0, &synth_bytes);
     let total = crate::checksum::ones_complement_add(hsum, datasum);
     let encoded = crate::checksum::encode_checksum_ascii(total, true);
@@ -401,7 +401,7 @@ pub(crate) fn compressed_verify_checksum(
         zdatasum_str.trim(),
         zhecksum_str.trim(),
     )?;
-    let synth_bytes = crate::hdu_image::serialize_header_to_disk_bytes(&synth);
+    let synth_bytes = crate::hdu_image::serialize_header_to_disk_bytes(&synth, 0);
     let hsum = crate::checksum::compute_checksum_bytes(0, &synth_bytes);
     let total = stream_uncompressed_image_be_checksum(&slf, py, hsum)?;
     Ok(Some(total == 0xFFFF_FFFF))
