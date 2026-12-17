@@ -155,6 +155,20 @@ impl DitherStream {
     }
 }
 
+// Dither stream for the encode side, or None for no dithering.
+// NO_DITHER must get None whatever the row number is: the decoder
+// ignores dithering for that method, so an offset added here would
+// stay in the data as noise.
+fn encode_dither(
+    method: DitherMethod, row_1based: u64, dither_seed: i64,
+) -> Option<DitherStream> {
+    if row_1based == 0 || matches!(method, DitherMethod::NoDither) {
+        None
+    } else {
+        Some(DitherStream::new(row_1based, dither_seed))
+    }
+}
+
 // Dequantize a tile of i32 quantized values to f32 (BITPIX=-32),
 // returning bytes in native byte order.  Per cfitsio, the
 // dither-1/2 formula is `(stored - offset + 0.5) * scale + zero`;
@@ -852,7 +866,8 @@ fn min_max_f64(
 // (which has special-case NaN handling in the per-pixel loop).
 //
 // `row_1based` is the FITS tile-row number used to seed the
-// per-tile dither sequence; pass 0 to disable dithering.
+// per-tile dither sequence; 0 disables dithering, as does the
+// NoDither method (see `encode_dither`).
 // `dither_seed` is the ZDITHER0 offset (1 = cfitsio default).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_float(
@@ -913,12 +928,7 @@ pub(crate) fn quantize_float(
         return None;
     }
 
-    // Dither setup.  When row_1based == 0 we don't dither.
-    let mut dither = if row_1based > 0 {
-        Some(DitherStream::new(row_1based, dither_seed))
-    } else {
-        None
-    };
+    let mut dither = encode_dither(method, row_1based, dither_seed);
 
     // Pick zeropt (bzero).
     let zeropt = if ngood == nx {
@@ -1042,11 +1052,7 @@ pub(crate) fn quantize_double(
         return None;
     }
 
-    let mut dither = if row_1based > 0 {
-        Some(DitherStream::new(row_1based, dither_seed))
-    } else {
-        None
-    };
+    let mut dither = encode_dither(method, row_1based, dither_seed);
 
     let zeropt = if ngood == nx {
         if matches!(method, DitherMethod::SubtractiveDither2) {
@@ -1132,11 +1138,7 @@ pub(crate) fn requantize_float_fixed_scale(
             bscale
         ));
     }
-    let mut dither = if row_1based > 0 {
-        Some(DitherStream::new(row_1based, dither_seed))
-    } else {
-        None
-    };
+    let mut dither = encode_dither(method, row_1based, dither_seed);
     let lo_legal = (i32::MIN as i64) + N_RESERVED_VALUES as i64;
     let hi_legal = i32::MAX as i64;
     let mut idata: Vec<i32> = Vec::with_capacity(fdata.len());
@@ -1187,11 +1189,7 @@ pub(crate) fn requantize_double_fixed_scale(
             bscale
         ));
     }
-    let mut dither = if row_1based > 0 {
-        Some(DitherStream::new(row_1based, dither_seed))
-    } else {
-        None
-    };
+    let mut dither = encode_dither(method, row_1based, dither_seed);
     let lo_legal = (i32::MIN as i64) + N_RESERVED_VALUES as i64;
     let hi_legal = i32::MAX as i64;
     let mut idata: Vec<i32> = Vec::with_capacity(fdata.len());
@@ -1386,6 +1384,36 @@ mod tests {
             "max round-trip error {} exceeds 2*bscale {}",
             max_err, qt.bscale,
         );
+    }
+
+    // The write paths always pass a real (>= 1) row number, so
+    // NoDither itself has to turn dithering off.
+    #[test]
+    fn no_dither_ignores_row_number() {
+        let f32s: Vec<f32> =
+            (0..64).map(|i| (i as f32 * 0.37).sin() * 10.0).collect();
+        let f64s: Vec<f64> = f32s.iter().map(|&v| v as f64).collect();
+        let m = DitherMethod::NoDither;
+        let qf = |row| {
+            quantize_float(&f32s, 16, 4, None, -0.25, m, row, 1)
+                .unwrap().idata
+        };
+        let qd = |row| {
+            quantize_double(&f64s, 16, 4, None, -0.25, m, row, 1)
+                .unwrap().idata
+        };
+        let rf = |row| {
+            requantize_float_fixed_scale(&f32s, 0.25, 0.0, m, row, 1)
+                .unwrap()
+        };
+        let rd = |row| {
+            requantize_double_fixed_scale(&f64s, 0.25, 0.0, m, row, 1)
+                .unwrap()
+        };
+        assert_eq!(qf(3), qf(0));
+        assert_eq!(qd(3), qd(0));
+        assert_eq!(rf(3), rf(0));
+        assert_eq!(rd(3), rd(0));
     }
 
     #[test]

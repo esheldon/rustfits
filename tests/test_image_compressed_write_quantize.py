@@ -452,20 +452,20 @@ def test_fitsio_read_agrees_across_matrix(algorithm_name, method):
 #     .tobytes()) of the read-back array.
 _GOLDEN = {
     ("Rice1", "no_dither"): (
-        "5b6642a8a04aae8a08dddaf6dbe11ce8f46f9e15a1efb645ca4e43f29c915161",
-        "29d9f483f6ff296bb0ebce1c506c8cdceaab1a82f5f76bc25644cb41af15f2d8",
+        "221e121eb99d55ea3daa774a8d31b22625b27d1f4101b5e0d1ae061a8cd6dfed",
+        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
     ),
     ("Rice1", "dither1"): (
-        "093b5bd4de9ff0c4b1b8b83ca5fdbb9f741f5a916457992228ed068c737cc7b7",
+        "b31d47f1c94ff3eb2f12af531192166eab9bba3bf40c19b5db0ddc0334586737",
         "3f03700d94cb30c18934f6dc89e573664adfe02ef5e41a76de275edaa102c595",
     ),
     ("Rice1", "dither2"): (
-        "8c1ef03a32f296a4d392d16ba160023dc78fda7e7fdb44c37a73f72b122e4f8e",
+        "4030788c1f9d98af984802563af71d031a6e79313978e05ecc21205ff7ecd18b",
         "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
     ),
     ("Gzip1", "no_dither"): (
-        "1054c62dc5869513edb2f27ebcce5753d5618a3d4fc67f8fab2695c52dc52975",
-        "29d9f483f6ff296bb0ebce1c506c8cdceaab1a82f5f76bc25644cb41af15f2d8",
+        "1fc0fe5201a742ddded42a4eec1619c836fa5c92c7f69b142fc25e3b55da3415",
+        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
     ),
     ("Gzip1", "dither1"): (
         "bd834607acebf70774402fe33f462c859fb1b50125c6d115bf2b551b5c1e610b",
@@ -476,8 +476,8 @@ _GOLDEN = {
         "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
     ),
     ("Gzip2", "no_dither"): (
-        "df799ab20fa6d04b4ddc7cd63fd99a77fc740b2398fd0d9b621bcfb1854610c7",
-        "29d9f483f6ff296bb0ebce1c506c8cdceaab1a82f5f76bc25644cb41af15f2d8",
+        "ad06fd61fda60930bd4b2e92e6c33723b370e56f4fbac47db30d7008fde4d038",
+        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
     ),
     ("Gzip2", "dither1"): (
         "21e2e70ef68a38d4199788e2270ed181f2dfa41392078a03aed25467962ba25f",
@@ -488,8 +488,8 @@ _GOLDEN = {
         "c6c867886dce1ec8c7059e60fecd0d3cd03673099f1fbd5324a9878808459407",
     ),
     ("Hcompress1", "no_dither"): (
-        "573834ec20a9d79d473e18a25a7f4445628edde6feae415a225f59b77b622b13",
-        "29d9f483f6ff296bb0ebce1c506c8cdceaab1a82f5f76bc25644cb41af15f2d8",
+        "263e7851844204bb42e5cb1a6bf69e79dc98ebc80ac1cf477dba96dd0c54a113",
+        "b1bf88e12eca92bbd47fb2801d5909589fc899f85c3f7f7cede0d13f504a71fc",
     ),
     ("Hcompress1", "dither1"): (
         "e8e22e1400247cf9bdd7b452fe443da3a79904cd19dfacab9bf69487a44c39a2",

@@ -10,6 +10,11 @@ the write paths encode at the pixel width.
 
 BYTEPIX=8 is permitted by the standard but rustfits doesn't support
 it, on read or write.
+
+Float images are quantized to 32-bit integers before RICE sees them,
+so their BYTEPIX is 4 for both f4 and f8.  rustfits through 0.1.8
+wrote ZBITPIX/8 there (-4 or -8), which crashes astropy; those files
+must still read and edit correctly in rustfits.
 """
 
 import os
@@ -231,3 +236,65 @@ def test_write_i8_rice_still_rejected():
                     np.zeros((8, 8), dtype="i8"),
                     compress=rustfits.Rice1(),
                 )
+
+
+def _write_float_rice(fname, dtype):
+    rng = np.random.default_rng(5)
+    img = rng.normal(100, 5, size=(40, 30)).astype(dtype)
+    with rustfits.FITS(fname, "w+") as f:
+        f.write_image(
+            img,
+            compress=rustfits.Rice1(),
+            quantize=rustfits.Quantize(level=16.0),
+        )
+    return img
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+def test_float_rice_bytepix_is_4(dtype):
+    """
+    The card is 4 for float images, and astropy reads the file.
+
+    The card is checked first: astropy 7.2 segfaults on a negative
+    BYTEPIX, which would take pytest down instead of failing.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        img = _write_float_rice(fname, dtype)
+        with rustfits.FITS(fname) as f:
+            assert _rice_params(f[1])["BYTEPIX"] == 4
+            got = f[1].read()
+        assert got.dtype == np.dtype(dtype)
+        np.testing.assert_allclose(got, img, atol=1.0)
+
+        astropy_fits = pytest.importorskip("astropy.io.fits")
+        ap = astropy_fits.getdata(fname, 1)
+        # Not exact: the C dequantization may use FMA on arm64.
+        np.testing.assert_allclose(ap, got, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+def test_float_rice_negative_bytepix_from_old_files(dtype):
+    """
+    Files written by rustfits <= 0.1.8 (BYTEPIX = -4 / -8) still read,
+    and in-place edits still work.
+    """
+    bad = -np.dtype(dtype).itemsize
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        _write_float_rice(fname, dtype)
+        with rustfits.FITS(fname) as f:
+            expected = f[1].read()
+        _patch_int_card(fname, "ZVAL2", 4, bad)
+
+        with rustfits.FITS(fname, "r+") as f:
+            assert _rice_params(f[1])["BYTEPIX"] == bad
+            np.testing.assert_array_equal(f[1].read(), expected)
+            f[1][3:5, 2:9] = np.full((2, 7), 100, dtype=dtype)
+            same = f[1].read()
+        with rustfits.FITS(fname) as f:
+            got = f[1].read()
+        np.testing.assert_array_equal(got, same)
+        np.testing.assert_allclose(got[3:5, 2:9], 100, atol=1.0)
+        # Rows are separate tiles, so the rest is untouched.
+        np.testing.assert_array_equal(got[5:], expected[5:])

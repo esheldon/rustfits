@@ -637,6 +637,19 @@ width of the RICE stream and need not equal `ZBITPIX/8`.  Two rules:
   decode.  Supporting the edit would mean converting each tile to
   the stream width, with a range check for 64-bit data.
 
+*Two float-write bugs in 0.1.0 - 0.1.8 (fixed 2026-12).*  Files with
+either one are still around, so keep reading them:
+
+- Float RICE images got `BYTEPIX = BITPIX/8`, i.e. -4 or -8.  It must
+  be 4: floats are quantized to i32 first.  The pixel data is fine,
+  and rustfits and fitsio read these files, but astropy 7.2 segfaults.
+  Setting the card to 4 repairs a file.
+- `method="no_dither"` still added the dither offset on write (all
+  algorithms, f4 and f8).  The decoder rightly doesn't subtract it, so
+  the rms error was sqrt(2) times what it should be, and the maximum
+  error a full step instead of half.  The extra noise can't be removed
+  from existing files.  `encode_dither` in `quantize.rs` now decides.
+
 *TODO (low priority): RICE_1 BYTEPIX=8, read and write.*  FITS 4.0
 Table 37 permits `BYTEPIX` 1, 2, 4 or 8, so this is a legal layout
 we don't support, not an undefined one.  Worth adding if it doesn't
