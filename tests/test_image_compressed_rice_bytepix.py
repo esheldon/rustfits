@@ -298,3 +298,43 @@ def test_float_rice_negative_bytepix_from_old_files(dtype):
         np.testing.assert_allclose(got[3:5, 2:9], 100, atol=1.0)
         # Rows are separate tiles, so the rest is untouched.
         np.testing.assert_array_equal(got[5:], expected[5:])
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+def test_documented_repair_of_old_float_rice_files(dtype):
+    """
+    The recipe in docs/tutorial/limitations.rst makes a file from
+    rustfits <= 0.1.8 readable by astropy, changes nothing else, and
+    leaves good files alone.  Keep the two in step.
+    """
+    astropy_fits = pytest.importorskip("astropy.io.fits")
+
+    def repair(fname):
+        with astropy_fits.open(
+            fname, mode="update", disable_image_compression=True
+        ) as hdus:
+            for hdu in hdus:
+                hdr = hdu.header
+                if hdr.get("ZCMPTYPE") == "RICE_1" and hdr.get("ZVAL2", 4) < 0:
+                    hdr["ZVAL2"] = 4
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fname = os.path.join(tmp, "t.fits")
+        _write_float_rice(fname, dtype)
+        with rustfits.FITS(fname, "r+") as f:
+            f[1].add_checksum()
+            expected = f[1].read()
+        with open(fname, "rb") as fobj:
+            good = fobj.read()
+
+        repair(fname)
+        with open(fname, "rb") as fobj:
+            assert fobj.read() == good
+
+        _patch_int_card(fname, "ZVAL2", 4, -np.dtype(dtype).itemsize)
+        repair(fname)
+        with open(fname, "rb") as fobj:
+            assert fobj.read() == good
+
+        got = astropy_fits.getdata(fname, 1)
+        np.testing.assert_allclose(got, expected, rtol=1e-5)

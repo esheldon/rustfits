@@ -9,6 +9,9 @@
   how to slice them.  They were missing in all earlier versions.
 - Clearer docs, with examples, for `write_image`, `write_table`,
   `create_image_hdu` and `create_table_hdu`.
+- The "Limitations" page of the tutorial now shows how to repair float
+  `Rice1` images written by versions 0.1.0 to 0.1.8, which astropy
+  can't read.
 
 ## 0.1.9
 
