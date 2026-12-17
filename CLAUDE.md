@@ -369,8 +369,8 @@ groups them by area.  `<area>` is one of:
   file URL).
 - `convenience` — the top-level `rustfits.read` / `rustfits.write`.
 
-`test_repr.py` and `test_healsparse_bitpack_roundtrip.py` are
-intentionally unprefixed.  Name a test for the area + feature it
+`test_repr.py`, `test_docstrings.py` and
+`test_healsparse_bitpack_roundtrip.py` are intentionally unprefixed.  Name a test for the area + feature it
 exercises, not the work item that introduced it (no "phaseN" names).
 
 ## Performance

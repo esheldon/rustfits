@@ -2427,10 +2427,12 @@ impl FITS {
     }
 
     /// Create a new image HDU and append it to the file.
-    //
-    /// Allocates the data section as all zeros.  Call 
-    /// :meth:`ImageHDU.write` on the newly created HDU to actually
-    /// write data.
+    ///
+    /// The data section is filled with zeros.  This method returns
+    /// ``None``; get the new HDU with ``fits[-1]`` and fill it with
+    /// :meth:`ImageHDU.write`, slice assignment, or
+    /// :meth:`ImageHDU.extend`.  If you already have all the data,
+    /// :meth:`write_image` does everything in one call.
     ///
     /// Parameters
     /// ----------
@@ -2457,25 +2459,24 @@ impl FITS {
     ///     requires every axis ``>= 4``, so the empty-axis-0 form
     ///     is unavailable under ``compress=Hcompress1(...)``.)
     /// extname : str, optional
-    ///     name to assign to this HDU.
+    ///     Name to assign to this HDU.
     /// extver : int, optional
     ///     Version to assign to this extension.
-    /// compress : Gzip1 / Gzip2 / Rice1 / Hcompress1 / Plio1, optional
-    ///     If set, create a tile-compressed image.
-    ///     Returned in Python
-    ///     as a :class:`CompressedImageHDU`) instead of a plain
-    ///     ``IMAGE`` extension.  All five algorithms are
-    ///     supported for integer dtypes; only GZIP_1 / GZIP_2
-    ///     for unquantized floats; all-but-PLIO for quantized
-    ///     floats.
+    /// compress : Gzip1, Gzip2, Rice1, Hcompress1, Plio1 or str, optional
+    ///     If set, create a tile-compressed image
+    ///     (:class:`CompressedImageHDU`) instead of a plain one.
+    ///     Pass a config object to choose options such as the tile
+    ///     shape, or a name such as ``'RICE_1'`` for the defaults.
+    ///     ``Gzip1`` and ``Gzip2`` work for every dtype.  ``Rice1``
+    ///     and ``Hcompress1`` don't accept 64-bit integers, and
+    ///     need ``quantize=`` for floats.  ``Plio1`` is for masks:
+    ///     non-negative ``u1``, ``i2`` or ``i4``.
     /// quantize : Quantize, optional
-    ///     Per-tile quantization config for float-image
-    ///     compression: ``rustfits.Quantize(level=...,
-    ///     method='dither1', seed=0)``.  Required when
-    ///     ``compress=`` is set and the dtype is ``f4``/``f8``
-    ///     and you want lossy storage.  Ignored for integer
-    ///     dtypes.  Omit on float input to write losslessly
-    ///     (raw float bytes through GZIP).
+    ///     Lossy compression settings for float images, e.g.
+    ///     ``rustfits.Quantize(level=4.0)``.  Requires ``compress=``;
+    ///     raises for integer dtypes.  Without it, float images are
+    ///     stored losslessly, which only ``Gzip1`` and ``Gzip2``
+    ///     support.
     /// blank : int, optional
     ///     Sentinel value for masked pixels (emits ``BLANK`` for
     ///     uncompressed, ``ZBLANK`` for compressed integer HDUs).
@@ -2486,16 +2487,27 @@ impl FITS {
     /// ValueError
     ///     Unsupported dtype, a non-positive inner dimension (axis
     ///     0 may be ``0`` but must not be negative), ``quantize=``
-    ///     without ``compress=``, ``blank=`` on a float dtype, or
+    ///     without ``compress=`` or on an integer dtype,
+    ///     ``blank=`` on a float dtype, or
     ///     other algorithm/dtype incompatibilities (see
     ///     :class:`Rice1` / :class:`Hcompress1` / :class:`Plio1`
     ///     for per-algorithm constraints).
     ///
     /// Notes
     /// -----
-    /// The first HDU created becomes the primary HDU.
-    /// subsequent calls produce extensions.
+    /// The first uncompressed image in a file becomes the primary
+    /// HDU.  Compressed images are always extensions, so an empty
+    /// primary HDU is added first if the file has none.
     ///
+    /// Examples
+    /// --------
+    /// Fill a large image a piece at a time::
+    ///
+    ///     with rustfits.FITS("out.fits", "w+") as fits:
+    ///         fits.create_image_hdu("f4", (10000, 10000), extname="sci")
+    ///         hdu = fits["sci"]
+    ///         for start in range(0, 10000, 1000):
+    ///             hdu[start:start + 1000, :] = make_rows(start)
     /// See Also
     /// --------
     /// create_table_hdu : The table-side counterpart.
@@ -2639,10 +2651,13 @@ impl FITS {
         self.finalize_hdu(py, &cards, offsets, HduKind::Image)
     }
 
-    /// Create a new binary table extension append it to the file.
+    /// Create a new binary table HDU and append it to the file.
     ///
-    /// Allocates the data section as all zeros.  Call :meth:`TableHDU.write`
-    /// on the newly created HDU to actually write data.
+    /// The rows are filled with zeros.  This method returns ``None``;
+    /// get the new HDU with ``fits[-1]`` and fill it with
+    /// :meth:`TableHDU.write` or :meth:`TableHDU.append`.  If you
+    /// already have all the data, :meth:`write_table` does everything
+    /// in one call.
     ///
     /// Parameters
     /// ----------
@@ -2653,12 +2668,11 @@ impl FITS {
     ///     For VLA columns, use Object dtype (``'O'``) for the
     ///     field and declare its inner type via ``var_dtypes=``.
     /// nrows : int, optional
-    ///     Initial row count.  Default ``0``; subsequent
-    ///     :meth:`TableHDU.write` requires the value to match
-    ///     this exactly, while :meth:`TableHDU.append` adds
-    ///     rows beyond it.
+    ///     Initial row count, default ``0``.
+    ///     :meth:`TableHDU.write` needs exactly this many rows;
+    ///     :meth:`TableHDU.append` adds more.
     /// extname : str, optional
-    ///     name to assign to this HDU.
+    ///     Name to assign to this HDU.
     /// extver : int, optional
     ///     Version to assign to this extension.
     /// units : dict, optional
@@ -2671,11 +2685,9 @@ impl FITS {
     ///     or ``'S'`` for ASCII strings.  The column itself must
     ///     be declared as Object dtype (``'O'``) in ``dtype``.
     /// bit_columns : list of str or True, optional
-    ///     Opt-in to bit-packed ``X`` storage for bool columns:
-    ///     a list of column names (case-insensitive) restricts the
-    ///     opt-in to those columns; ``True`` is a soft global
-    ///     toggle for ALL ``b1`` columns.  Default is one byte
-    ///     per bool (``L``).
+    ///     Bool columns to store as packed bits (``X``) instead
+    ///     of one byte per value (``L``, the default).  Give a list
+    ///     of column names, or ``True`` for every bool column.
     /// heap_format : {'P', 'Q'}, optional
     ///     Descriptor format for VLA columns.  ``'P'`` (default)
     ///     uses 8-byte descriptors with a 4 GB heap ceiling;
@@ -2686,8 +2698,8 @@ impl FITS {
     ///     :class:`CompressedTableHDU` in Python) instead of a
     ///     plain BINTABLE.  Accepts:
     ///
-    ///     * ``True`` — compress every column with 
-    ///       per-dtype defaults.  These defaults match cfitsio.
+    ///     * ``True`` — compress every column with a default
+    ///       chosen by dtype, matching cfitsio.
     ///     * a string alias (``'GZIP_1'`` / ``'GZIP_2'`` /
     ///       ``'RICE_1'``) or config-class instance
     ///       (``Gzip1()`` / ``Gzip2()`` / ``Rice1()``) — apply
@@ -2708,6 +2720,26 @@ impl FITS {
     ///     ``ztilelen=`` set without ``compress=``; invalid
     ///     ``compress=`` form; or an algorithm not legal for
     ///     a column's dtype (e.g. ``RICE_1`` on float).
+    ///
+    /// Examples
+    /// --------
+    /// Create an empty table and add rows as they become available::
+    ///
+    ///     dtype = [("id", "i8"), ("ra", "f8"), ("dec", "f8")]
+    ///     with rustfits.FITS("cat.fits", "w+") as fits:
+    ///         fits.create_table_hdu(
+    ///             dtype, extname="cat", units={"ra": "deg", "dec": "deg"},
+    ///         )
+    ///         hdu = fits["cat"]
+    ///         for rows in make_chunks():
+    ///             hdu.append(rows)
+    ///
+    /// A column whose cells vary in length::
+    ///
+    ///     fits.create_table_hdu(
+    ///         [("id", "i8"), ("flux", "O")], nrows=100,
+    ///         var_dtypes={"flux": "f4"},
+    ///     )
     ///
     /// See Also
     /// --------
@@ -2879,38 +2911,69 @@ impl FITS {
 
     /// Create an image HDU from ``data`` and write the pixels.
     ///
-    /// One-call convenience that combines
-    /// :meth:`create_image_hdu` and :meth:`ImageHDU.write`.  The
-    /// HDU's dtype and shape are taken from ``data``; everything
-    /// else is forwarded to :meth:`create_image_hdu`.
+    /// The dtype and shape are taken from ``data``.  To create an
+    /// image without having all the pixels yet, use
+    /// :meth:`create_image_hdu`.
     ///
     /// Parameters
     /// ----------
     /// data : array_like
-    ///     The pixel data to write.  Anything ``numpy.asanyarray``
-    ///     accepts: an ndarray, a MaskedArray (mask is preserved
-    ///     through the write — see :class:`ImageHDU.write`), or a
-    ///     nested Python sequence.  Must have a supported numpy
-    ///     dtype (``u1`` / ``i1`` / ``i2`` / ``u2`` / ``i4`` /
-    ///     ``u4`` / ``i8`` / ``u8`` / ``f4`` / ``f8``).
-    /// extname, extver, compress, quantize, blank
-    ///     Forwarded to :meth:`create_image_hdu`; see that method
-    ///     for the full kwarg semantics.
+    ///     The pixels: an ndarray, a MaskedArray (needs ``blank=`` for
+    ///     integer data), or a nested sequence.  The dtype must be one
+    ///     of ``u1`` / ``i1`` / ``i2`` / ``u2`` / ``i4`` / ``u4`` /
+    ///     ``i8`` / ``u8`` / ``f4`` / ``f8``.
+    /// extname : str, optional
+    ///     Name of the new HDU, so it can be found with
+    ///     ``fits[extname]``.
+    /// extver : int, optional
+    ///     Version number, to tell apart HDUs with the same name.
+    /// compress : Gzip1, Gzip2, Rice1, Hcompress1, Plio1 or str, optional
+    ///     Write a tile-compressed image, e.g.
+    ///     ``compress=rustfits.Rice1()``, or ``compress='RICE_1'`` for
+    ///     the defaults.
+    /// quantize : Quantize, optional
+    ///     Lossy compression settings for float images.  Without it
+    ///     float images are stored losslessly, which only ``Gzip1``
+    ///     and ``Gzip2`` support.
+    /// blank : int, optional
+    ///     Integer images only: the stored value that marks a masked
+    ///     pixel.  Float images use NaN.
     /// header : FITSHeader or dict, optional
-    ///     Cards to copy into the new HDU after the write.  Routed
-    ///     through :meth:`FITSHeader.update`, which silently skips
-    ///     protected/structural cards when copying from another
-    ///     FITSHeader and raises on protected cards in a dict.
+    ///     Cards to copy into the new HDU.  Structural keywords such
+    ///     as ``NAXIS`` are skipped when copying a
+    ///     :class:`FITSHeader`, and raise ``ValueError`` in a dict.
     ///
     /// Returns
     /// -------
     /// hdu : ImageHDU or CompressedImageHDU
-    ///     The newly created HDU, ready for further reads/writes
-    ///     while the FITS handle is open.
+    ///     The new HDU, usable while the file is open.
+    ///
+    /// Examples
+    /// --------
+    /// Write an image with a name and some header keywords::
+    ///
+    ///     with rustfits.FITS("out.fits", "w+") as fits:
+    ///         fits.write_image(
+    ///             image, extname="sci",
+    ///             header={"object": "m31", "exptime": (30.0, "seconds")},
+    ///         )
+    ///
+    /// Compress an integer image without loss::
+    ///
+    ///     fits.write_image(mask, compress=rustfits.Rice1())
+    ///
+    /// Compress a float image, lossy and then lossless::
+    ///
+    ///     fits.write_image(
+    ///         image, compress=rustfits.Rice1(),
+    ///         quantize=rustfits.Quantize(level=16.0),
+    ///     )
+    ///     fits.write_image(image, compress=rustfits.Gzip2())
     ///
     /// See Also
     /// --------
-    /// create_image_hdu : Schema-only create (no data write).
+    /// create_image_hdu : Create without data; more detail on
+    ///     ``compress``, ``quantize`` and ``blank``.
     /// write_table : The table-side counterpart.
     #[pyo3(signature = (
         data, *, extname=None, extver=None,
@@ -2952,49 +3015,80 @@ impl FITS {
         Ok(hdu)
     }
 
-    /// Create a new binary table HDU from ``data`` and write the rows.
+    /// Create a binary table HDU from ``data`` and write the rows.
     ///
-    /// One-call convenience that combines
-    /// :meth:`create_table_hdu` and :meth:`TableHDU.write`.  The
-    /// table schema (dtype + nrows) is derived from ``data``;
-    /// everything else is forwarded to :meth:`create_table_hdu`.
-    ///
-    /// If the file has no HDUs yet, an empty primary image is
-    /// written first (the FITS standard forbids BINTABLE as the
-    /// primary HDU).
+    /// The columns and the number of rows are taken from ``data``.
+    /// To create a table without having all the rows yet, use
+    /// :meth:`create_table_hdu`.
     ///
     /// Parameters
     /// ----------
     /// data : structured ndarray, dict, or list/tuple of arrays
-    ///     The rows to write.  Three accepted shapes:
+    ///     The table, in one of three forms:
     ///
-    ///     * **structured ndarray** — dtype is taken from
-    ///       ``data.dtype``, nrows from ``len(data)``.
-    ///     * **dict** ``{name: array}`` — dtype is composed
-    ///       field-by-field from each column's ndarray dtype;
-    ///       all arrays must have the same length.
-    ///     * **list / tuple of arrays + names=** — same as dict,
-    ///       with names supplied as a separate argument.
+    ///     * a structured array
+    ///     * a dict ``{name: array}``, all the same length
+    ///     * a list or tuple of arrays, with ``names=``
     /// names : sequence of str, optional
-    ///     Column names for the list/tuple input form.  Required
-    ///     when ``data`` is a list or tuple; rejected for the
-    ///     other two forms (the names are already implied).
-    /// extname, extver, units, var_dtypes, bit_columns, heap_format, compress, ztilelen
-    ///     Forwarded to :meth:`create_table_hdu`; see that method
-    ///     for the full kwarg semantics.
+    ///     Column names.  Required for a list or tuple of arrays, and
+    ///     rejected for the other forms.
+    /// extname : str, optional
+    ///     Name of the new HDU, so it can be found with
+    ///     ``fits[extname]``.
+    /// extver : int, optional
+    ///     Version number, to tell apart HDUs with the same name.
+    /// units : dict, optional
+    ///     ``{column_name: unit}``, e.g. ``{"ra": "deg"}``.
+    /// var_dtypes : dict, optional
+    ///     ``{column_name: dtype}``, giving the element type of each
+    ///     column whose cells vary in length.  Those columns must be
+    ///     Object arrays.
+    /// bit_columns : list of str or True, optional
+    ///     Bool columns to store as packed bits instead of one byte
+    ///     per value; ``True`` means all of them.
+    /// heap_format : {'P', 'Q'}, optional
+    ///     For variable-length columns.  Use ``'Q'`` if they hold more
+    ///     than 4 GB in total.
+    /// compress : bool, str, config object or dict, optional
+    ///     Write a tile-compressed table.  ``True`` picks an algorithm
+    ///     for each column by dtype; a dict ``{column_name: algorithm}``
+    ///     sets some of them yourself.  astropy and fitsio can't
+    ///     decompress these tables.
+    /// ztilelen : int, optional
+    ///     Rows per compressed tile.  Requires ``compress=``.
     /// header : FITSHeader or dict, optional
-    ///     Cards to copy into the new HDU after the write.  Same
-    ///     semantics as ``write_image``'s ``header=``.
+    ///     Cards to copy into the new HDU.  Structural keywords such
+    ///     as ``NAXIS`` are skipped when copying a
+    ///     :class:`FITSHeader`, and raise ``ValueError`` in a dict.
     ///
     /// Returns
     /// -------
     /// hdu : TableHDU or CompressedTableHDU
-    ///     The newly created HDU, ready for further reads/writes
-    ///     while the FITS handle is open.
+    ///     The new HDU, usable while the file is open.
+    ///
+    /// Notes
+    /// -----
+    /// A table can't be the first HDU in a FITS file, so an empty
+    /// primary HDU is added first if the file has none.
+    ///
+    /// Examples
+    /// --------
+    /// Write a table from a dict of arrays::
+    ///
+    ///     with rustfits.FITS("cat.fits", "w+") as fits:
+    ///         fits.write_table(
+    ///             {"id": ids, "ra": ra, "dec": dec},
+    ///             extname="cat", units={"ra": "deg", "dec": "deg"},
+    ///         )
+    ///
+    /// Compress it, choosing the algorithm for one column::
+    ///
+    ///     fits.write_table(data, compress={"id": "GZIP_2"})
     ///
     /// See Also
     /// --------
-    /// create_table_hdu : Schema-only create (no data write).
+    /// create_table_hdu : Create without data; more detail on
+    ///     ``var_dtypes``, ``bit_columns`` and ``compress``.
     /// write_image : The image-side counterpart.
     #[pyo3(signature = (
         data, *, names=None,

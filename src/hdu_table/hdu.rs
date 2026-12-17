@@ -35,6 +35,10 @@ use super::write_vla::{
     any_var_column, append_vla_aware, repack_table_heap, write_vla_aware,
 };
 
+// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
+// `cards_version` at parse time.
+type MetaCache = Arc<Mutex<Option<(u64, Arc<TableMeta>)>>>;
+
 /// A binary-table HDU (``XTENSION='BINTABLE'``).
 ///
 /// Returned by indexing a :class:`FITS` object at a position
@@ -44,15 +48,15 @@ use super::write_vla::{
 ///
 /// All reads return numpy structured arrays whose dtype reflects
 /// the on-disk schema after the default ``scale=True`` mapping:
-/// the unsigned-int trick (BSCALE=1 + BZERO=2**(n-1)) promotes
+/// the unsigned-int trick (TSCAL=1 + TZERO=2**(n-1)) promotes
 /// to the matching unsigned dtype, other scaling produces ``f8``,
 /// and TNULL-bearing integer columns can be returned as
 /// ``numpy.ma.MaskedArray`` via ``mask_null=True``.
 ///
 /// Indexing is symmetric for reads and writes: anything readable
-/// via ``hdu[key]`` (rows, single column, multi-column subset,
-/// ``(row, col)`` cell) is writable via ``hdu[key] = value``.
-/// See the individual methods for details.
+/// via ``hdu[key]`` (rows, a single column, a list of columns) is
+/// writable via ``hdu[key] = value``.  To reach one cell, pick the
+/// column first: ``hdu["ra"][5]``.
 ///
 /// Examples
 /// --------
@@ -75,7 +79,9 @@ use super::write_vla::{
 ///
 ///     arr = hdu[35:100]
 ///     arr = hdu[rows]
-///     single = hdu[35]
+///     single = hdu[35]          # one row, as a record
+///     ra = hdu["ra"][:]         # one column, as a plain array
+///     value = hdu["ra"][35]     # one cell
 ///
 ///     # a column subset.  The read does not occur until
 ///     # rows are specified or .read() is called
@@ -87,6 +93,7 @@ use super::write_vla::{
 ///     hdu[35:100] = data
 ///     hdu[rows] = data
 ///     hdu[columns][rows] = sub_data
+///     hdu["ra"][35] = 197.3
 ///
 /// Overwrite the whole table::
 ///
@@ -110,10 +117,6 @@ use super::write_vla::{
 /// Compressed binary tables (``ZTABLE=T``) return the subclass
 /// :class:`CompressedTableHDU` instead, which overrides the read
 /// and write methods to handle per-tile decompression.
-// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
-// `cards_version` at parse time.
-type MetaCache = Arc<Mutex<Option<(u64, Arc<TableMeta>)>>>;
-
 #[pyclass(extends = HDU, subclass)]
 pub(crate) struct TableHDU {
     // Lazily-populated per-HDU parsed-metadata cache.  See `meta()`

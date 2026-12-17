@@ -98,8 +98,8 @@ the default is lossless.  Choose with the ``quantize=`` kwarg:
 * ``level`` (default 4.0) — N-sigma per quantum.  Negative values
   pin bscale directly to ``-level``.
 * ``method`` — one of ``"no_dither"``, ``"dither1"`` (default,
-  matches cfitsio), ``"dither2"`` (preserves NaN through a
-  reserved sentinel).
+  matches cfitsio), ``"dither2"`` (like ``"dither1"``, but exact
+  zeros stay exactly zero).  All three preserve NaN.
 * ``seed`` — ZDITHER0 (default 0 → on-disk value 1).
 
 Lossless float compression requires ``compress=Gzip1(...)`` or

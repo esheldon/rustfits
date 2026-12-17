@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+### Other changes
+
+- `help()` and the API docs now show the descriptions of `ImageHDU`,
+  `CompressedImageHDU`, `TableHDU` and `CompressedTableHDU`, including
+  how to slice them.  They were missing in all earlier versions.
+- Clearer docs, with examples, for `write_image`, `write_table`,
+  `create_image_hdu` and `create_table_hdu`.
+
 ## 0.1.9
 
 ### Bug fixes

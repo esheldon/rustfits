@@ -21,6 +21,10 @@ use crate::common::{
 use crate::hdu::HDU;
 use crate::header::card_int;
 
+// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
+// `cards_version` at parse time.
+type MetaCache = Arc<Mutex<Option<(u64, Arc<ImageMeta>)>>>;
+
 /// An uncompressed image HDU (primary or ``XTENSION='IMAGE'``).
 ///
 /// Returned by indexing a :class:`FITS` object at a position
@@ -49,7 +53,8 @@ use crate::header::card_int;
 /// Slice into a 2-D image (numpy semantics — row-major)::
 ///
 ///     subimg = hdu[100:200, 50:150]
-///     scalar = hdu[5, 6]              # 0-d → numpy scalar
+///     scalar = hdu[5, 6]              # numpy scalar
+///     hdu[100:200, 50:150] = subimg   # needs a file open for writing
 ///
 /// Grow along the slow axis::
 ///
@@ -60,10 +65,6 @@ use crate::header::card_int;
 /// Tile-compressed images (``ZIMAGE=T`` on disk) return the
 /// subclass :class:`CompressedImageHDU` instead, which overrides
 /// reads and writes to handle per-tile (de)compression.
-// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
-// `cards_version` at parse time.
-type MetaCache = Arc<Mutex<Option<(u64, Arc<ImageMeta>)>>>;
-
 #[pyclass(extends = HDU, subclass)]
 pub(crate) struct ImageHDU {
     // Phase 5 meta cache: parsed ImageMeta keyed by cards_version.
