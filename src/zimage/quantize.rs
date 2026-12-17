@@ -33,8 +33,8 @@ const N_RANDOM: usize = 10000;
 // with quantized values produced by the noise/range heuristic.
 // (NULL_VALUE_I32 also fits cleanly within i32 even after negation
 // — picked as INT32_MIN+1 rather than INT32_MIN for that reason.)
-const NULL_VALUE_I32: i32 = -2147483647;
-const ZERO_VALUE_I32: i32 = -2147483646;
+pub(crate) const NULL_VALUE_I32: i32 = -2147483647;
+pub(crate) const ZERO_VALUE_I32: i32 = -2147483646;
 
 // ZQUANTIZ values that imply some form of quantization was
 // applied.  Absence of the keyword defaults to NoDither when

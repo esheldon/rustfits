@@ -431,3 +431,24 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_compressed_image_with_standard_blank_keyword():
+    """
+    In compressed integer images the FITS standard keeps the value in
+    BLANK.  Files from fpack have it there.
+    """
+    data = np.arange(20, dtype="i2").reshape(4, 5)
+    with tempfile.TemporaryDirectory() as tmp:
+        fn = os.path.join(tmp, "t.fits.fz")
+        with rustfits.FITS(fn, "w+") as f:
+            f.write_image(data, compress=rustfits.Rice1(), header={"blank": 7})
+            assert "ZBLANK" not in f[1].header
+        with rustfits.FITS(fn, "r+") as f:
+            got = f[1].read(mask_blank=True)
+            np.testing.assert_array_equal(np.ma.getmaskarray(got), data == 7)
+            # Masked pixels are written with this value too.
+            f[1].write(np.ma.MaskedArray(data, mask=data == 3))
+            assert f[1].read()[0, 3] == 7
+        with rustfits.FITS(fn) as f:
+            assert f[1].read(mask_blank=True).mask[0, 3]

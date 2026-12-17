@@ -236,6 +236,20 @@ Everything else is documented inline at the cited locations.
 
 ---
 
+### 16. Lossy HCOMPRESS loses NaN, blank and exact-zero pixels
+
+- **Trigger:** writing an image with undefined pixels, or with zeros
+  and `SUBTRACTIVE_DITHER_2`, using HCOMPRESS_1 with a scale above 1.
+- **Symptom:** the special value that marks such pixels is changed by
+  the compression, so many are read back as ordinary numbers (46 of 67
+  NaNs in one test at scale 8), without any warning.  The standard
+  (10.2.2) recommends storing a mask in a `NULL_PIXEL_MASK` column.
+  cfitsio doesn't write or read it; nor does astropy.
+- **Workaround:** rustfits refuses to write them
+  (`check_special_pixels` in `src/hdu_image_compressed/write.rs`).  It
+  doesn't support the mask either.
+- **Upstream status:** not filed.
+
 ## fitsio (Python wrapper)
 
 ### 6. compressed-image `__setitem__` sweep `free(): invalid next size` — NOT a real bug (non-local corruption)

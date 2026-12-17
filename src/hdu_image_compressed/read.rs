@@ -134,12 +134,12 @@ pub(crate) fn read_compressed_image_data(
     }
 
     // Compute the blank mask BEFORE scaling (stored space, per
-    // the FITS spec — ZBLANK names the raw on-disk sentinel).
-    // For integer ZBITPIX this is a simple `arr == ZBLANK` mask;
+    // the FITS spec — the card has the raw on-disk sentinel).
+    // For integer ZBITPIX this is a simple `arr == blank` mask;
     // the float branch was rejected at the top.
     let mask_opt = if mask_blank {
         crate::hdu_image::compute_blank_mask_from_value(
-            meta.zblank, &out_arr,
+            meta.blank, &out_arr,
         )?
     } else {
         None

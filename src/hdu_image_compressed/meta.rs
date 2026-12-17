@@ -173,10 +173,10 @@ pub(crate) struct CompressedImageMeta {
     // when scale=True).  Defaults are (1.0, 0.0).
     pub(crate) bscale: f64,
     pub(crate) bzero: f64,
-    // ZBLANK card value (the integer sentinel for masked pixels);
-    // None when absent.  Only the `read(mask_blank=True)` path
-    // consults it.  Cached so neither hot path needs cards at all.
-    pub(crate) zblank: Option<i64>,
+    // Stored value of blank pixels, from ZBLANK or BLANK.  None for
+    // float images, or if there is no such card.  Only used by
+    // `read(mask_blank=True)`.
+    pub(crate) blank: Option<i64>,
 }
 
 // Parse all of the above from the cards Vec.  Same validation rules
@@ -235,12 +235,12 @@ pub(crate) fn parse_compressed_image_meta(cards: &[String]) -> PyResult<Compress
         )));
     }
     let (bscale, bzero) = crate::hdu_image::parse_bscale_bzero(cards);
-    let zblank = parse_keyword(cards, "ZBLANK");
+    let blank = crate::hdu_image::compressed_blank(cards);
     Ok(CompressedImageMeta {
         zbitpix, image_shape, tile_shape, n_tiles, algorithm,
         blocksize, bytepix, smooth,
         naxis1, theap,
-        cols, quant, bscale, bzero, zblank,
+        cols, quant, bscale, bzero, blank,
     })
 }
 
