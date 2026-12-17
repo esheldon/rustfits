@@ -594,7 +594,7 @@ pub(crate) fn write_compressed_image_data(
 
     // ----- MaskedArray entry -----
     // If `data` is a numpy.ma.MaskedArray, fill masked positions
-    // with the appropriate sentinel (NaN for float HDUs; ZBLANK
+    // with the appropriate sentinel (NaN for float HDUs; BLANK
     // from the header for integer HDUs).  No-op for plain ndarrays.
     let unmasked =
         crate::hdu_image::unwrap_masked_input(py, data, cards, true)?;

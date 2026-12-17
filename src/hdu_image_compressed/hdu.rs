@@ -538,7 +538,7 @@ impl CompressedImageHDU {
     ///
     /// Same signature and semantics as :meth:`ImageHDU.read`:
     /// ``scale`` applies ``BSCALE``/``BZERO``; ``mask_blank``
-    /// returns a ``MaskedArray`` on ``ZBLANK`` matches.
+    /// returns a ``MaskedArray`` on ``BLANK`` matches.
     ///
     /// Notes
     /// -----
@@ -601,7 +601,7 @@ impl CompressedImageHDU {
     /// data : numpy.ndarray or numpy.ma.MaskedArray
     ///     See :meth:`ImageHDU.write` for the dtype rules
     ///     (BITPIX-native, scaled, or f8 for general scaling;
-    ///     MaskedArray auto-fills via ``ZBLANK`` or NaN).
+    ///     MaskedArray auto-fills via ``BLANK`` or NaN).
     /// start : Any, optional
     ///     Not supported.  Passing anything other than ``None``
     ///     raises ``NotImplementedError``.

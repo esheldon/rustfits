@@ -60,9 +60,8 @@ pub(crate) fn read_compressed_image_data(
     let quant = meta.quant.as_ref();
     let n_tiles = meta.n_tiles;
 
-    // mask_blank parallels the uncompressed ImageHDU behavior, but
-    // uses ZBLANK instead of BLANK (per the FITS Tile Compression
-    // Convention).  Forbidden on float ZBITPIX — the spec says
+    // mask_blank parallels the uncompressed ImageHDU behavior (for
+    // the keyword, see `compressed_blank`).  Forbidden on float ZBITPIX — the spec says
     // BLANK is integer-only, NaN serves the same role for floats.
     // (For quantized-float compressed HDUs, the ZBLANK card stores
     // cfitsio's NaN sentinel value -2147483647 in i32 stored

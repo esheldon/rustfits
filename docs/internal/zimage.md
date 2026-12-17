@@ -1124,9 +1124,15 @@ non-GZIP algorithms reject level kwarg.
 **BLANK / ZBLANK + MaskedArray support.**  Shipped 2026-05-23
 for both compressed and uncompressed image HDUs.
 
+For compressed integer images the standard (10.1.3) puts the value
+in `BLANK`, and `ZBLANK` is for quantized floats.  Through 0.1.9 we
+wrote `ZBLANK` for integers too, which `funpack` drops.  Reading
+accepts both (`compressed_blank`), checking `ZBLANK` first like
+cfitsio.
+
 API:
 - `create_image_hdu(..., blank=<sentinel>)` — emits `BLANK`
-  (uncompressed) or `ZBLANK` (compressed integer) so reads
+  so reads
   with `mask_blank=True` find the sentinel.  Value is in
   PHYSICAL space (user's dtype); transformed to STORED space
   for the card when the unsigned-int trick is in play (e.g.,

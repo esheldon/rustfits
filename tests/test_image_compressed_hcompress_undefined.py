@@ -142,7 +142,6 @@ def test_integers_without_blank_keyword():
             fits.write_image(data, compress=compress)
             error = fits[1].read().astype("i4") - data
             assert np.abs(error).max() < 20
-            # The standard's name for it.  Ours is ZBLANK.
             fits[1].header["blank"] = value
             with pytest.raises(ValueError, match="blank pixels"):
                 fits[1].write(data)

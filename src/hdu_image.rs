@@ -910,9 +910,8 @@ fn read_image_data(
 // Compute a per-pixel bool mask of `arr == sentinel`.  Returns
 // None when the sentinel is None (caller wraps the data with
 // nomask for consistent return type without an unused mask
-// allocation).  Used for both `BLANK` (uncompressed images) and
-// `ZBLANK` (tile-compressed images) — the spec mandates the
-// integer sentinel comparison happens in stored space (pre-
+// allocation).  Used for uncompressed and compressed images — the
+// spec mandates the integer sentinel comparison happens in stored space (pre-
 // scaling).  All callers now pull the sentinel from their cached
 // meta (ImageMeta.blank / CompressedImageMeta.blank) rather than
 // re-parsing the card on every read.
@@ -926,8 +925,8 @@ pub(crate) fn compute_blank_mask_from_value(
 }
 
 // Stored value of blank pixels in a compressed integer image, or None.
-// The FITS standard says it is in BLANK.  Files from rustfits have it in
-// ZBLANK, which cfitsio also checks first.
+// The FITS standard says it is in BLANK.  Files from rustfits 0.1.9 and
+// earlier have it in ZBLANK, which cfitsio also checks first.
 pub(crate) fn compressed_blank(cards: &[String]) -> Option<i64> {
     if parse_keyword(cards, "ZBITPIX")? < 0 {
         return None;
@@ -944,12 +943,12 @@ pub(crate) fn compressed_blank(cards: &[String]) -> Option<i64> {
 // point; masked positions are auto-filled with the appropriate
 // sentinel before encoding.  Sentinel source:
 //   - Float dtype: NaN (always available, regardless of header).
-//   - Integer dtype: header keyword (BLANK for uncompressed,
-//     ZBLANK for compressed), in STORED space — transformed to
+//   - Integer dtype: the BLANK header keyword (see also
+//     `compressed_blank`), in STORED space — transformed to
 //     PHYSICAL space for the fill since the user's MaskedArray
 //     is in their dtype (which may be u2/u4/etc. after the
 //     unsigned-int trick).
-//   - Integer dtype with no BLANK/ZBLANK in header: clear error
+//   - Integer dtype with no BLANK in header: clear error
 //     pointing user at create_image_hdu(..., blank=...).
 //
 // Returns the underlying ndarray when input is not a MaskedArray
@@ -1003,20 +1002,19 @@ pub(crate) fn unwrap_masked_input(
         // scalar to the array's dtype).
         np.getattr("nan")?.unbind()
     } else {
-        let (key, stored) = if is_compressed {
-            ("ZBLANK", compressed_blank(header))
+        let stored = if is_compressed {
+            compressed_blank(header)
         } else {
-            ("BLANK", parse_keyword(header, "BLANK"))
+            parse_keyword(header, "BLANK")
         };
         let Some(stored) = stored else {
-            return Err(PyValueError::new_err(format!(
-                "MaskedArray input requires {} to be set in the \
+            return Err(PyValueError::new_err(
+                "MaskedArray input requires BLANK to be set in the \
                  header so masked positions can be filled with the \
                  sentinel value.  Set it at create time with \
                  `create_image_hdu(..., blank=<sentinel>)`, or fill \
                  the masked positions yourself before write.",
-                key,
-            )));
+            ));
         };
         // Transform stored space → physical space (the user's
         // dtype).  Identity for plain integer dtypes; addition of

@@ -1,18 +1,18 @@
 """
-BLANK/ZBLANK sentinel + mask_blank read on both uncompressed and
+BLANK sentinel + mask_blank read on both uncompressed and
 compressed image HDUs.
 
 API surface added in this PR:
 
 1. **Read.**  `hdu.read(mask_blank=True)` returns a
    `numpy.ma.MaskedArray` with True at pixels whose stored value
-   matches the header's `BLANK` (uncompressed) or `ZBLANK`
-   (compressed).  Same semantics on both HDU types.
+   matches the header's `BLANK`.  Same semantics on both HDU types.
+   Older compressed files have it in `ZBLANK`.
 
 2. **Create.**  `create_image_hdu(..., blank=<sentinel>)` emits
-   the `BLANK` card (uncompressed) or `ZBLANK` card (compressed)
-   so reads with `mask_blank=True` find the sentinel.  Value is
-   in PHYSICAL space (user's dtype); transformed to STORED space
+   the `BLANK` card so reads with `mask_blank=True` find the
+   sentinel.  Value is in PHYSICAL space (user's dtype); transformed
+   to STORED space
    for the card when the unsigned-int trick is in play.
 
 3. **Write.**  Two paths to populate masked pixels:
@@ -25,6 +25,8 @@ API surface added in this PR:
 """
 
 import os
+import shutil
+import subprocess
 import tempfile
 
 import numpy as np
@@ -71,7 +73,7 @@ def test_uncompressed_blank_round_trip(dtype):
 )
 def test_compressed_blank_round_trip(dtype, AlgoCls):
     """
-    Compressed: same round trip via ZBLANK.
+    Compressed: same round trip.
     """
     np_dtype = np.dtype(dtype)
     sentinel = int(np.iinfo(np_dtype).max) - 1
@@ -88,14 +90,15 @@ def test_compressed_blank_round_trip(dtype, AlgoCls):
             )
             f[1].write(data)
         with rustfits.FITS(fn) as f:
-            assert f[1].header["ZBLANK"] == sentinel
+            assert f[1].header["BLANK"] == sentinel
+            assert "ZBLANK" not in f[1].header
             masked = f[1].read(mask_blank=True)
             assert int(masked.mask.sum()) == 4
 
 
 def test_no_blank_returns_nomask():
     """
-    When BLANK/ZBLANK is absent from the header, mask_blank=True
+    When BLANK is absent from the header, mask_blank=True
     still returns a MaskedArray (consistent return type) but with
     no positions masked.
     """
@@ -118,7 +121,7 @@ def test_no_blank_returns_nomask():
 def test_unsigned_trick_blank():
     """
     For unsigned-trick dtypes (e.g. u2 stored as i2 + BZERO=32768),
-    `blank=` is in PHYSICAL space.  The BLANK/ZBLANK card on disk
+    `blank=` is in PHYSICAL space.  The BLANK card on disk
     is in STORED space (i.e., transformed by subtracting BZERO).
     Round-trip via mask_blank=True works against the user's
     physical dtype.
@@ -137,8 +140,8 @@ def test_unsigned_trick_blank():
             )
             f[1].write(data)
         with rustfits.FITS(fn) as f:
-            # ZBLANK card is in stored space (i2 → 65535-32768=32767)
-            assert f[1].header["ZBLANK"] == 32767
+            # BLANK card is in stored space (i2 → 65535-32768=32767)
+            assert f[1].header["BLANK"] == 32767
             masked = f[1].read(mask_blank=True)
             assert int(masked.mask.sum()) == 1
             assert masked.mask[1, 2]
@@ -151,7 +154,7 @@ def test_unsigned_trick_blank():
 def test_masked_array_write_compressed():
     """
     Compressed write accepts numpy.ma.MaskedArray; masked positions
-    are auto-filled with the header's ZBLANK sentinel.
+    are auto-filled with the header's BLANK sentinel.
     """
     with tempfile.TemporaryDirectory() as tmp:
         fn = os.path.join(tmp, "t.fits.fz")
@@ -326,7 +329,7 @@ def test_mask_blank_on_float_compressed_rejected():
 
 def test_masked_array_integer_no_header_rejected():
     """
-    Integer HDU + MaskedArray + no BLANK/ZBLANK in header → clear
+    Integer HDU + MaskedArray + no BLANK in header → clear
     error pointing user at create_image_hdu(blank=).
     """
     with tempfile.TemporaryDirectory() as tmp:
@@ -380,7 +383,7 @@ def test_masked_array_with_nomask_no_blank_needed():
 
 def test_astropy_reads_rustfits_blank_compressed():
     """
-    rustfits-written compressed file with ZBLANK reads back via
+    rustfits-written compressed file with BLANK reads back via
     astropy.  Astropy's convention for integer + BLANK/ZBLANK is
     to promote to float and put NaN at the sentinel positions
     (rather than returning a MaskedArray) — so we check for NaN.
@@ -403,7 +406,7 @@ def test_astropy_reads_rustfits_blank_compressed():
             assert not np.isnan(ap[0, 0])
 
 
-def test_fitsio_reads_rustfits_zblank():
+def test_fitsio_reads_rustfits_blank_compressed():
     """
     fitsio reads the file too; sentinel values are visible (fitsio
     doesn't auto-mask).
@@ -424,27 +427,28 @@ def test_fitsio_reads_rustfits_zblank():
             rt = f[1].read()
             assert (rt[3:5, 3:5] == -1).all()
             hdr = f[1].read_header()
-            assert hdr["ZBLANK"] == -1
+            assert hdr["BLANK"] == -1
 
 
-if __name__ == "__main__":
-    import sys
-
-    sys.exit(pytest.main([__file__, "-v"]))
-
-
-def test_compressed_image_with_standard_blank_keyword():
+@pytest.mark.parametrize("keyword", ["BLANK", "ZBLANK"])
+def test_blank_keyword_of_compressed_image(keyword):
     """
     In compressed integer images the FITS standard keeps the value in
-    BLANK.  Files from fpack have it there.
+    BLANK, and so do we.  Up to 0.1.9 we wrote ZBLANK instead.
     """
     data = np.arange(20, dtype="i2").reshape(4, 5)
     with tempfile.TemporaryDirectory() as tmp:
         fn = os.path.join(tmp, "t.fits.fz")
         with rustfits.FITS(fn, "w+") as f:
-            f.write_image(data, compress=rustfits.Rice1(), header={"blank": 7})
-            assert "ZBLANK" not in f[1].header
+            f.write_image(data, compress=rustfits.Rice1(), blank=7)
+        with open(fn, "r+b") as fobj:
+            raw = fobj.read()
+            assert raw.count(b"BLANK   =") == 1
+            assert b"ZBLANK" not in raw
+            fobj.seek(0)
+            fobj.write(raw.replace(b"BLANK   =", f"{keyword:<8}=".encode()))
         with rustfits.FITS(fn, "r+") as f:
+            assert f[1].header[keyword] == 7
             got = f[1].read(mask_blank=True)
             np.testing.assert_array_equal(np.ma.getmaskarray(got), data == 7)
             # Masked pixels are written with this value too.
@@ -452,3 +456,24 @@ def test_compressed_image_with_standard_blank_keyword():
             assert f[1].read()[0, 3] == 7
         with rustfits.FITS(fn) as f:
             assert f[1].read(mask_blank=True).mask[0, 3]
+
+
+@pytest.mark.skipif(shutil.which("funpack") is None, reason="needs funpack")
+def test_funpack_keeps_blank():
+    data = np.arange(20, dtype="i2").reshape(4, 5)
+    with tempfile.TemporaryDirectory() as tmp:
+        fn = os.path.join(tmp, "t.fits")
+        with rustfits.FITS(fn + ".fz", "w+") as f:
+            f.write_image(data, compress=rustfits.Rice1(), blank=7)
+        subprocess.run(
+            ["funpack", fn + ".fz"], check=True, capture_output=True
+        )
+        with rustfits.FITS(fn) as f:
+            got = f[-1].read(mask_blank=True)
+            np.testing.assert_array_equal(np.ma.getmaskarray(got), data == 7)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))
