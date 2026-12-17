@@ -703,17 +703,16 @@ impl Rice1 {
 ///     nearest, no dither), 'dither1' (SUBTRACTIVE_DITHER_1: add
 ///     a pseudorandom offset before rounding so quantization noise
 ///     is white), 'dither2' (SUBTRACTIVE_DITHER_2: like dither1
-///     but reserves a sentinel for NaN so float-NaN survives the
-///     round-trip).  cfitsio's default is SUBTRACTIVE_DITHER_1.
+///     but pixels that are exactly zero stay exactly zero).  NaN
+///     survives the round-trip with all three.  cfitsio's default
+///     is SUBTRACTIVE_DITHER_1.
 ///     To skip quantization entirely (lossless raw float GZIP),
 ///     pass `quantize=None` (or omit the kwarg) to
 ///     `create_image_hdu` — do NOT construct a `Quantize` at all.
 /// seed : int, default 0
-///     ZDITHER0 random seed, recorded as a header card.  Zero
-///     means "pick one automatically" at create time (cfitsio
-///     uses a checksum of the data).  Positive values are passed
-///     through verbatim — useful when reproducible output across
-///     runs matters.
+///     Random seed for the dither, recorded in the header as
+///     ZDITHER0.  ``0`` is stored as ``1``; positive values are
+///     stored as given.  The output is reproducible either way.
 #[pyclass(from_py_object)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Quantize {
@@ -806,9 +805,8 @@ impl Quantize {
         self.method.short_name()
     }
 
-    /// Random seed (``ZDITHER0``).  ``0`` means "pick one
-    /// automatically at create time"; positive values pass
-    /// through verbatim for reproducible output.
+    /// Random seed (``ZDITHER0``).  ``0`` is stored as ``1``;
+    /// positive values are stored as given.
     #[getter]
     fn seed(&self) -> i64 {
         self.seed

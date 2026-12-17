@@ -55,6 +55,10 @@ use super::write::{
 // concurrency model.
 pub(crate) type TileCache = BytesBoundLruCache<u64>;
 
+// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
+// `cards_version` at parse time.
+type MetaCache = Arc<Mutex<Option<(u64, Arc<CompressedImageMeta>)>>>;
+
 /// A tile-compressed image HDU (``ZIMAGE=T`` on disk).
 ///
 /// The user-facing surface mirrors :class:`ImageHDU` exactly:
@@ -104,10 +108,6 @@ pub(crate) type TileCache = BytesBoundLruCache<u64>;
 /// Use :meth:`FITS.create_image_hdu` with ``compress=`` to
 /// create a tile-compressed image.  Direct construction from
 /// Python is not supported.
-// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
-// `cards_version` at parse time.
-type MetaCache = Arc<Mutex<Option<(u64, Arc<CompressedImageMeta>)>>>;
-
 #[pyclass(extends = ImageHDU)]
 pub(crate) struct CompressedImageHDU {
     pub(crate) cache: Arc<TileCache>,
@@ -510,6 +510,10 @@ impl CompressedImageHDU {
         compressed_verify_datasum(slf, py)
     }
 
+    /// Verify the stored ``ZHECKSUM`` over the full HDU.
+    ///
+    /// Returns ``True`` / ``False`` / ``None`` (``None`` means
+    /// the card is absent).
     fn verify_checksum(
         slf: PyRef<'_, Self>, py: Python<'_>,
     ) -> PyResult<Option<bool>> {

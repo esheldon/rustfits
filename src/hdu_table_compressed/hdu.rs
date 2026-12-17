@@ -84,6 +84,10 @@ pub(crate) fn header_has_ztable(header: &[String]) -> bool {
 // pyclass
 // ---------------------------------------------------------------------------
 
+// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
+// `cards_version` at parse time.
+type MetaCache = Arc<Mutex<Option<(u64, Arc<CompressedTableMeta>)>>>;
+
 /// A tile-compressed binary-table HDU (``ZTABLE=T`` on disk).
 ///
 /// The user-facing surface mirrors :class:`TableHDU` exactly:
@@ -120,12 +124,12 @@ pub(crate) fn header_has_ztable(header: &[String]) -> bool {
 /// Read just like an uncompressed table::
 ///
 ///     arr = hdu.read()
-///     ra_dec = hdu.read(columns=["RA", "DEC"])
+///     ra_dec = hdu.read(columns=["ra", "dec"])
 ///     chunk = hdu[1000:2000]
 ///
 /// Inspect compression::
 ///
-///     print(hdu.compression)         # {'RA': 'GZIP_2', 'FLAG': 'RICE_1', ...}
+///     print(hdu.compression)         # {'ra': 'GZIP_2', 'id': 'RICE_1', ...}
 ///     print(hdu.n_tiles, hdu.ztile_rows)
 ///
 /// Notes
@@ -138,10 +142,6 @@ pub(crate) fn header_has_ztable(header: &[String]) -> bool {
 /// supported on compressed tables; rebuild the table through
 /// a fresh :meth:`FITS.create_table_hdu` + :meth:`write` to
 /// change the schema.
-// Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
-// `cards_version` at parse time.
-type MetaCache = Arc<Mutex<Option<(u64, Arc<CompressedTableMeta>)>>>;
-
 #[pyclass(extends = TableHDU)]
 pub(crate) struct CompressedTableHDU {
     pub(crate) cache: Arc<ColumnTileCache>,
