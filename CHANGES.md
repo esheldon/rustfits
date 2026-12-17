@@ -1,6 +1,6 @@
 # Changes
 
-## 0.1.9 (unreleased)
+## 0.1.9
 
 ### Bug fixes
 
