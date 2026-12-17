@@ -1112,7 +1112,11 @@ impl CompressedTableHDU {
         compressed_table_verify_datasum(&super_)
     }
 
-    /// Verify the stored ``ZHECKSUM`` over the full HDU.
+    /// Verify the stored ``ZHECKSUM``, which is the ``CHECKSUM`` of
+    /// the original, uncompressed HDU.
+    ///
+    /// It covers the header, so it stops being valid when a key is
+    /// changed.
     ///
     /// Returns ``True`` / ``False`` / ``None`` (``None`` means
     /// the card is absent).

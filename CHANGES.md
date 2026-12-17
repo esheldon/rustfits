@@ -46,6 +46,12 @@
   cells in compressed tables.
 - Reading a compressed table after a second `write()` through the same
   handle could return the old data.  The file itself was correct.
+- `verify_checksum()` returned False for intact images compressed with
+  `fpack`, and for some tables.  It now recovers the original header, as
+  `funpack` does.  `add_checksum()` on compressed HDUs now covers the
+  whole header.  For images, changes to most keys went unnoticed before.
+  Checksums from earlier versions still verify with this version, but
+  earlier versions will report new ones as invalid.
 - An ASCII table that was created but not yet written could not be read.
   It now reads as blank fields: 0, or an empty string.  In unsigned
   columns, blank is 2**63, because of their `TZERO` offset.

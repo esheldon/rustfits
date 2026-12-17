@@ -228,29 +228,52 @@ fn stream_uncompressed_image_be_checksum(
     Ok(stream.finish())
 }
 
-// Build the synthetic header bytes of the *equivalent uncompressed
-// image HDU* — i.e., what the header would look like if the same
-// image were stored without compression.  Used to compute
-// ZHECKSUM: we sum (synthetic_uncompressed_header + uncompressed
-// data) and encode the complement.
-//
-// Cards included (minimum required for a valid IMAGE extension
-// header + the cards a reader would care about for round-trip):
-//   XTENSION = 'IMAGE'  (compressed HDUs can't be primary)
-//   BITPIX   = <ZBITPIX>
-//   NAXIS    = <ZNAXIS>
-//   NAXISn   = <ZNAXISn>
-//   PCOUNT   = 0
-//   GCOUNT   = 1
-//   BSCALE / BZERO / BLANK   (if present in the BINTABLE header
-//                              — unsigned-int trick / BLANK
-//                              sentinel propagate to the
-//                              uncompressed equivalent)
-//   EXTNAME / EXTVER         (if present)
-//   DATASUM  = <ZDATASUM placeholder / value>
-//   CHECKSUM = <ZHECKSUM placeholder / value>
-//   END
-fn build_equivalent_uncompressed_header(
+// Recover the header of the original image, following cfitsio's
+// `imcomp_copy_comp2img`.
+fn original_image_cards(cards: &[String]) -> Vec<String> {
+    use crate::checksum::is_numbered_key;
+    use crate::header::{card_int, card_string};
+    let mut original = crate::checksum::rename_cards(cards, |key| {
+        let new = match key {
+            "ZSIMPLE" => "SIMPLE",
+            "ZTENSION" => "XTENSION",
+            "ZBITPIX" => "BITPIX",
+            "ZNAXIS" => "NAXIS",
+            "ZEXTEND" => "EXTEND",
+            "ZBLOCKED" => "BLOCKED",
+            "ZPCOUNT" => "PCOUNT",
+            "ZGCOUNT" => "GCOUNT",
+            "ZHECKSUM" => "CHECKSUM",
+            "ZDATASUM" => "DATASUM",
+            "XTENSION" | "BITPIX" | "NAXIS" | "PCOUNT" | "GCOUNT"
+            | "TFIELDS" | "THEAP" | "ZIMAGE" | "ZQUANTIZ" | "ZDITHER0"
+            | "ZCMPTYPE" | "ZBLANK" | "CHECKSUM" | "DATASUM" => return None,
+            _ if is_numbered_key(key, "ZNAXIS") => &key[1..],
+            _ if ["NAXIS", "TTYPE", "TFORM", "ZTILE", "ZNAME", "ZVAL"]
+                .iter().any(|p| is_numbered_key(key, p)) => return None,
+            _ => key,
+        };
+        Some(new.to_string())
+    });
+    // fpack adds this name to images that had none.
+    original.retain(|c| !c.starts_with("EXTNAME = 'COMPRESSED_IMAGE'"));
+    // Images that were never uncompressed don't have these.
+    if !cards.iter().any(|c| {
+        c.starts_with("ZSIMPLE ") || c.starts_with("ZTENSION")
+    }) {
+        original.splice(0..0, [
+            card_string("XTENSION", "IMAGE", "image extension"),
+            card_int("PCOUNT", 0, "required keyword; must = 0"),
+            card_int("GCOUNT", 1, "required keyword; must = 1"),
+        ]);
+    }
+    original
+}
+
+// The header used for ZHECKSUM by rustfits 0.1.9 and earlier.  It has
+// only the cards below, so other keys weren't covered.  Needed to verify
+// files from those versions.
+fn legacy_original_cards(
     cards: &[String],
     datasum_value: &str,
     checksum_value: &str,
@@ -326,36 +349,8 @@ pub(crate) fn compressed_add_checksum(
     let datasum = stream_uncompressed_image_be_checksum(&slf, py, 0)?;
     let super_ = slf.into_super().into_super();
     let cards = super_.header_snapshot()?;
-    // ZHECKSUM is computed against the *equivalent uncompressed*
-    // header bytes (per the FITS Tile Compression Convention),
-    // not the BINTABLE header.  Build that synthetic header,
-    // sum it + the uncompressed data, encode the complement,
-    // then store the encoded value as ZHECKSUM on the BINTABLE.
-    let datasum_str = crate::checksum::format_datasum(datasum);
-    let synth_zero = build_equivalent_uncompressed_header(
-        &cards,
-        &datasum_str,
-        "0000000000000000",
-    )?;
-    let synth_bytes = crate::hdu_image::serialize_header_to_disk_bytes(&synth_zero, 0);
-    let hsum = crate::checksum::compute_checksum_bytes(0, &synth_bytes);
-    let total = crate::checksum::ones_complement_add(hsum, datasum);
-    let encoded = crate::checksum::encode_checksum_ascii(total, true);
-    let encoded_str = std::str::from_utf8(&encoded)
-        .expect("encode_checksum_ascii produces printable ASCII");
-    // Update the BINTABLE's ZDATASUM and ZHECKSUM cards.
-    let mut new_cards = cards.clone();
-    crate::checksum::set_or_insert_string_card(
-        &mut new_cards,
-        "ZDATASUM",
-        &datasum_str,
-        "checksum of uncompressed data",
-    );
-    crate::checksum::set_or_insert_string_card(
-        &mut new_cards,
-        "ZHECKSUM",
-        encoded_str,
-        "checksum of equivalent uncompressed HDU",
+    let new_cards = crate::checksum::cards_with_zhecksum(
+        &cards, datasum, original_image_cards,
     );
     crate::hdu_image::commit_header_update(&super_, new_cards)
 }
@@ -383,26 +378,19 @@ pub(crate) fn compressed_verify_checksum(
 ) -> PyResult<Option<bool>> {
     let super_ref = slf.as_super().as_super();
     let cards = super_ref.header_snapshot()?;
-    let Some(_zhecksum) = parse_string_keyword(&cards, "ZHECKSUM") else {
+    let Some(zhecksum) = parse_string_keyword(&cards, "ZHECKSUM") else {
         return Ok(None);
     };
-    let Some(zdatasum_str) = parse_string_keyword(&cards, "ZDATASUM") else {
+    let Some(zdatasum) = parse_string_keyword(&cards, "ZDATASUM") else {
         // Spec requires ZDATASUM for the invariant to hold.
         return Ok(Some(false));
     };
-    // Re-run the equivalent-uncompressed-HDU sum and check the
-    // invariant total == 0xFFFFFFFF.  Streaming the data section
-    // with seed=header_checksum threads the running checksum
-    // through both halves without ever materializing the data
-    // bytes in RAM.
-    let zhecksum_str = parse_string_keyword(&cards, "ZHECKSUM").unwrap();
-    let synth = build_equivalent_uncompressed_header(
-        &cards,
-        zdatasum_str.trim(),
-        zhecksum_str.trim(),
-    )?;
-    let synth_bytes = crate::hdu_image::serialize_header_to_disk_bytes(&synth, 0);
-    let hsum = crate::checksum::compute_checksum_bytes(0, &synth_bytes);
-    let total = stream_uncompressed_image_be_checksum(&slf, py, hsum)?;
-    Ok(Some(total == 0xFFFF_FFFF))
+    let datasum = stream_uncompressed_image_be_checksum(&slf, py, 0)?;
+    let legacy =
+        legacy_original_cards(&cards, zdatasum.trim(), zhecksum.trim())?;
+    Ok(Some(
+        crate::checksum::original_checksum_is_valid(
+            &original_image_cards(&cards), datasum,
+        ) || crate::checksum::original_checksum_is_valid(&legacy, datasum)
+    ))
 }
