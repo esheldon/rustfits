@@ -213,6 +213,93 @@ pub(crate) fn set_or_insert_string_card(
     }
 }
 
+// ---------- ZHECKSUM of compressed HDUs ----------
+//
+// ZHECKSUM is the CHECKSUM of the original, uncompressed HDU.  The
+// original header is recovered from the compressed one by renaming
+// cards, as funpack does, so that comments and user keys are included.
+// Each compressed HDU type has its own function for that.
+
+// Rename or remove cards.  `new_key` gets each keyword and returns the
+// new one, or None to remove the card.
+pub(crate) fn rename_cards(
+    cards: &[String],
+    new_key: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    cards.iter().filter_map(|card| {
+        let key = card.get(..8).unwrap_or(card).trim_end();
+        let new = new_key(key)?;
+        if new == key {
+            Some(card.clone())
+        } else {
+            Some(format!("{:<8}{}", new, &card[8..]))
+        }
+    }).collect()
+}
+
+// Whether `key` is `prefix` followed by a number, as in TFORM12.
+pub(crate) fn is_numbered_key(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix).is_some_and(|n| {
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+// Return `cards` with ZDATASUM and ZHECKSUM set.  `datasum` is the
+// checksum of the uncompressed data, and `original_cards` recovers the
+// original header.
+pub(crate) fn cards_with_zhecksum(
+    cards: &[String],
+    datasum: u32,
+    original_cards: impl Fn(&[String]) -> Vec<String>,
+) -> Vec<String> {
+    let comment = "checksum of equivalent uncompressed HDU";
+    let mut new_cards = cards.to_vec();
+    set_or_insert_string_card(
+        &mut new_cards, "ZDATASUM", &format_datasum(datasum),
+        "checksum of uncompressed data",
+    );
+    set_or_insert_string_card(
+        &mut new_cards, "ZHECKSUM", "0000000000000000", comment,
+    );
+    let header = crate::hdu_image::serialize_header_to_disk_bytes(
+        &original_cards(&new_cards), 0,
+    );
+    let total = ones_complement_add(
+        compute_checksum_bytes(0, &header), datasum,
+    );
+    let encoded = encode_checksum_ascii(total, true);
+    let encoded = std::str::from_utf8(&encoded)
+        .expect("encode_checksum_ascii produces printable ASCII");
+    set_or_insert_string_card(&mut new_cards, "ZHECKSUM", encoded, comment);
+    new_cards
+}
+
+// Whether the original HDU has a valid CHECKSUM.  `original` is its
+// header, and `datasum` the checksum of the uncompressed data.
+//
+// The original header may have had unused blocks, which count in the
+// checksum.  The compressed file doesn't say how many, so try up to
+// MAX_SPARE_BLOCKS of them.
+pub(crate) fn original_checksum_is_valid(
+    original: &[String], datasum: u32,
+) -> bool {
+    const MAX_SPARE_BLOCKS: usize = 50;
+    let header = crate::hdu_image::serialize_header_to_disk_bytes(
+        original, 0,
+    );
+    let blank_block = compute_checksum_bytes(0, &[b' '; 2880]);
+    let mut total = ones_complement_add(
+        compute_checksum_bytes(0, &header), datasum,
+    );
+    for _ in 0..=MAX_SPARE_BLOCKS {
+        if total == 0xFFFF_FFFF {
+            return true;
+        }
+        total = ones_complement_add(total, blank_block);
+    }
+    false
+}
+
 // ---------- DATASUM / CHECKSUM computation against an HDU ----------
 
 // Streaming accumulator over the cfitsio-byte-exact checksum.

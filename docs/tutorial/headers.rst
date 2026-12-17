@@ -237,4 +237,12 @@ doesn't auto-update on writes (matches cfitsio and astropy).
 For compressed HDUs, rustfits emits ``ZHECKSUM`` / ``ZDATASUM``
 computed against the *equivalent uncompressed* data, per the
 FITS Tile Compression Convention.  Verification works the same
-way and is byte-exact with cfitsio.
+way, also for files compressed with ``fpack``.  There are cases
+where the original HDU can't be recovered exactly, and intact
+files don't verify:
+
+* float images that ``fpack`` compressed with loss.
+* ``HIERARCH`` keys with lower-case letters, which ``fpack``
+  converts to upper case.
+* tables with variable-length columns whose heap had unused space
+  that wasn't filled with zeros.  ``fpack`` doesn't keep that.

@@ -1289,12 +1289,23 @@ of file size.  The compressed-image checksum
 (`read_uncompressed_image_be_bytes` in
 `hdu_image_compressed.rs`) still materializes the full
 ndarray — predates the streaming rule; flagged as a
-follow-up perf item.  All three variants build a synthetic
-equivalent-uncompressed-HDU header for the ZHECKSUM
-computation.  Reuses the `rewrite_header_to_disk` helper
+follow-up perf item.  The compressed variants recover the original
+header for ZHECKSUM (next paragraph).  Reuses the `rewrite_header_to_disk` helper
 from `header.rs` (now `pub(crate)`) so a header that grows
 past its reserved blocks gets in-place expansion (same
 machinery the FITSHeader edit path uses).
+
+**Header used for ZHECKSUM.**  `original_image_cards` /
+`original_table_cards` rename the Z cards back and drop the
+compression-only ones, following cfitsio's `imcomp_copy_comp2img` /
+`fits_uncompress_table`.  Comments and user keys (also those starting
+with Z) are kept, so a CHECKSUM that `fpack` saved as ZHECKSUM
+verifies.  Unused blocks in the original header count in its checksum,
+but the compressed file doesn't say how many there were, so
+`original_checksum_is_valid` tries up to 50.  Through 0.1.9 we summed
+a header built from a fixed list of cards instead, so `fpack` files
+failed and changes to user keys went unnoticed.  Verifying still
+accepts that form (`legacy_original_cards`); nothing writes it.
 
 `ChecksumStream` (in `src/checksum.rs`) is the streaming
 accumulator that makes per-chunk feeding correct:

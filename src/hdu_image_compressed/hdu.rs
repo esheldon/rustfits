@@ -510,7 +510,12 @@ impl CompressedImageHDU {
         compressed_verify_datasum(slf, py)
     }
 
-    /// Verify the stored ``ZHECKSUM`` over the full HDU.
+    /// Verify the stored ``ZHECKSUM``, which is the ``CHECKSUM`` of
+    /// the original, uncompressed HDU.
+    ///
+    /// It covers the header, so it stops being valid when a key is
+    /// changed.  It can't be valid if ``fpack`` compressed float
+    /// data with loss, because the original data are gone.
     ///
     /// Returns ``True`` / ``False`` / ``None`` (``None`` means
     /// the card is absent).
