@@ -182,7 +182,11 @@ pub(crate) fn repack_compressed_table_heap(
         } else {
             current_pcount
         };
-        if cur.new_offset + cur.length > next_read_start {
+        // A blob moving forward could also overwrite itself, because
+        // `stream_copy_in_file` copies it front to back in chunks.
+        if cur.new_offset > cur.old_offset
+            || cur.new_offset + cur.length > next_read_start
+        {
             fast_path_safe = false;
             break;
         }

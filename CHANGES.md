@@ -4,6 +4,11 @@
 
 ### Bug fixes
 
+- `repack()` could silently corrupt variable-length cells or compressed
+  tiles that take more than 1 MiB in the file.  It could happen after two
+  or more assignments to cells or tiles, if they made the data stored
+  before the large one longer.  All earlier versions are affected, and
+  the overwritten values can't be recovered from the file.
 - Deleting header keys, deleting table columns or shortening a long
   string value could leave a file that can't be read, because the header
   then needed fewer 2880-byte blocks.  Deleting one key was enough if

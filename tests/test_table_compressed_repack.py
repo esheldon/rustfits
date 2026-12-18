@@ -281,3 +281,26 @@ def test_repack_round_trip_same_handle_and_reopen():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-x"])
+
+
+def test_repack_large_column_tile_moves_forward(tmp_path):
+    """
+    Replacing a column's tile twice with a longer one makes repack move
+    the next column's tile forward.  A tile bigger than the 1 MiB copy
+    buffer must not be overwritten before it is read.
+    """
+    fname = str(tmp_path / "t.fits")
+    rng = np.random.default_rng(7)
+    nrows = 400_000
+    data = np.zeros(nrows, dtype=[("a", "i4"), ("b", "i4")])
+    data["b"] = rng.integers(0, 2**31 - 1, nrows)
+    with rustfits.FITS(fname, "w+") as fits:
+        fits.write_table(data, compress=rustfits.Gzip1(), ztilelen=nrows)
+    with rustfits.FITS(fname, "r+") as fits:
+        for _ in range(2):
+            data["a"][:5000] = rng.integers(0, 2**31 - 1, 5000)
+            fits[1]["a"][:5000] = data["a"][:5000]
+        fits[1].repack()
+        np.testing.assert_array_equal(fits[1].read(), data)
+    with rustfits.FITS(fname) as fits:
+        np.testing.assert_array_equal(fits[1].read(), data)
