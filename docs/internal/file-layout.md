@@ -72,55 +72,55 @@ write paths computed the header's offset from its cards; they now all go
 through `rewrite_header_to_disk`.  The checksum code takes the block
 count too, since CHECKSUM covers every header block.
 
-## Image overflow: in-place data-section grow
+## Resizing a data section
 
-`ImageHDU.extend` uses the same `shift_file_tail_and_update_offsets`
-primitive when growing an HDU that is not the last on disk.  The
-mechanics differ from header grow only in *where* bytes are inserted
-and *what* the caller updates on self:
+Every change to the size of an HDU's data section goes through
+`resize_data_section(file, layout, data_offset, old_data_bytes,
+new_data_bytes, tainted)` in `common.rs`.  Until 2026-12 the same logic
+was repeated in 19 places.
 
-1. Compute `delta = new_padded - current_padded` (block-rounded new
-   data size minus block-rounded old data size).
-2. If `file_len > current_hdu_end` (non-last HDU): call
-   `shift_file_tail_and_update_offsets(file, layout,
-   after_offset = self.data_offset + current_padded, delta, taint)`.
-   Then `zero_fill_range(file, after_offset, delta, taint)` to overwrite
-   the gap left behind (the first `delta` bytes of the shifted tail,
-   which contain stray bytes from the old next-HDU's header).
-3. Else (last HDU): just `set_len(new_hdu_end)` — the OS zero-extends,
-   no shift needed.
-4. Update self's `NAXISn` card in memory (clone-then-replace, disk-write-
-   before-commit ordering).  Self's `HduOffsets` are **unchanged**: only
-   the data section grew, header_offset/data_offset/header_block_count
-   are all the same.
-5. Write the updated header to self.header_offset.
-6. `write_image_data` writes the new rows.
+1. Round both sizes up to whole blocks.  Nothing happens if the number
+   of blocks is unchanged.
+2. If bytes follow the HDU in the file (`file_len > old_end`), move them
+   with `shift_file_tail_and_update_offsets` (grow) or
+   `shift_file_tail_backward_and_update_offsets` (shrink), at
+   `after_offset = old_end`.  Both update the offsets of every later
+   HDU through the shared `Arc<HduOffsets>`, so handles issued earlier
+   keep working.  After a grow, the gap is zero-filled, because it still
+   holds the start of what was moved.
+3. Otherwise `set_len(new_end)`.
 
-Because data-section grow doesn't touch self's offsets, the helper's
-"update everyone with header_offset >= after_offset" rule still skips
-self (self.header_offset < self.data_offset <= after_offset) — only
-later HDUs shift.  The shared `Arc<HduOffsets>` model gives the same
-transparent post-grow handles as the header-grow path.
+The HDU's own offsets don't change (`header_offset < data_offset <=
+after_offset`), and the caller updates its header (NAXISn, NAXIS2,
+PCOUNT) afterwards with the usual disk-write-before-commit order.
 
-**Taint semantics in image grow:** same as header grow — failures inside
-the shift loop, zero-fill, header write, or image-data write all taint
-because the file layout has been mutated by then.  Pre-shift failures
-(file lock, metadata) do not taint.
+`old_data_bytes` has to be the size the data has in the file at that
+moment.  That is the size the header gives (`NAXIS1 * NAXIS2 + PCOUNT`
+for tables and compressed HDUs), plus any working space taken with
+`grow_file_to_at_least`.
 
-**Table data grow uses the same primitive.**  `TableHDU.append`
-(Phase 3 of the table-write roadmap) calls
-`shift_file_tail_and_update_offsets` with `after_offset =
-self.data_offset + current_padded` to make room for the appended
-rows.  For VLA tables (Phase 4) the padded extent also includes the
-heap (PCOUNT) and the existing heap is relocated forward to sit
-after the new main rows.  Self's offsets stay unchanged just like
-image grow.
+`grow_data_section` is the same call, but does nothing when the new size
+is smaller.  Writes, appends and assignments use it: a second `write()`
+with less data keeps the space the HDU has (see `pcount_after_write`),
+since only `repack()` gives space back.  Column insert / delete and
+`repack()` call `resize_data_section` directly.
 
-**Taint semantics in the grow path:** pre-shift failures (file lock,
-metadata, `set_len`) do NOT taint — nothing on disk has moved yet.  Any
-failure inside the shift loop, the post-shift `flush`, or the subsequent
-header `write_all`/`flush` DOES taint, because the file may now be
-inconsistent.  See the `check_not_tainted` block above.
+`grow_file_to_at_least` is a different tool: it makes sure there is room
+for at least so many bytes, measured from what is in the file (the next
+HDU's start, or the file length).  The compressed-table writers call it
+once per blob while the heap grows, and repack uses it for its working
+space.  It doesn't zero the gap, so those paths end with
+`write_data_fill`.
+
+**Bytes after the last HDU.**  A file can have bytes after its last HDU
+that are not a full header.  `resize_data_section` moves them with the
+end of the data, like later HDUs.  `grow_file_to_at_least` treats them
+as free space.
+
+**Taint semantics:** failing to extend the file (`set_len` when
+growing) does NOT taint, because nothing has moved yet.  Any failure in
+the shift loop, the zero-fill, a truncating `set_len`, or the header and
+data writes that follow DOES taint.
 
 ## The fill after the data
 
@@ -135,137 +135,71 @@ for every resizing operation; add new ones to its `CASES`.
 
 ## Heap repack: drop orphans + shrink the file
 
-Both `TableHDU.repack()` (VLA tables) and
-`CompressedImageHDU.repack()` rebuild the heap with only the bytes
-that live descriptors point at, dropping orphans accumulated by
-`__setitem__` (and `extend` on the compressed side).  When the new
-padded extent is smaller than the old, the on-disk file shrinks too:
-the last HDU uses `set_len`; non-last HDUs go through a backward
-file-tail shift via the shared primitive
-`shift_file_tail_backward_and_update_offsets` (common.rs), the
-mirror image of the forward grow primitive — destination offsets
-land BEFORE source so the copy walks front-to-back without overlap
-worries.  Later HDUs' offsets bump DOWN by `delta` via the shared
-`Arc<HduOffsets>` model, so previously-issued handles transparently
-see the post-shrink layout.
+`TableHDU.repack()` (VLA tables), `CompressedImageHDU.repack()` and
+`CompressedTableHDU.repack()` rebuild the heap with only the bytes that
+live descriptors point at, dropping the orphans left by `__setitem__`,
+`extend` and `append`.  The file shrinks with the heap.
 
-Algorithm (same shape on all three sides — BINTABLE VLA, ZIMAGE,
-ZTABLE):
-1. Read the descriptor table into RAM (small: bounded by
-   `n_rows * row_width` for BINTABLE / `n_tiles * row_width`
-   for the compressed flavors — typically a few KB to a few MB).
-2. Walk every row × every descriptor column.  For each live
-   cell (`nelements > 0`) record a `MovePlan { old_off,
-   length, new_off }` and rewrite the in-memory descriptor in
-   the descriptor-table buffer to point at the new offset.
-   Skip empty cells (descriptor stays / is canonicalized to
-   `(0, 0)`).
-3. If `new_pcount == current_pcount` (already compact), bail.
-4. Sort plans by `old_off` so the in-place fast path reads
-   sequentially without backtracking.
-5. Decide fast vs slow path.  Fast path needs: no cell moves
-   forward (`new_off <= old_off`; a forward move would overwrite
-   the rest of a cell bigger than the 1 MiB copy buffer), and for
-   every adjacent `[i, i+1]` pair in sorted-by-old_off order, plan
-   i's write region ends at or before plan i+1's read region
-   (`new_off + length <= next_read_start`).  Holds for the
-   typical post-setitem orphan pattern (orphans before live
-   tail).
-6. Fast path: `stream_copy_in_file` each live cell from
-   `heap_start + old_off` → `heap_start + new_off` in 1 MiB
-   chunks.  Skipping plans where `new_off == old_off`.
-7. Slow path: `grow_file_to_at_least(main_bytes +
-   current_pcount + new_pcount)` to allocate staging room
-   past the current heap end (this shifts later HDUs forward
-   when non-last); copy live cells from `heap_start + old_off`
-   → `staging_start + new_off`; back-copy from staging to
-   `heap_start + new_off`.
-8. Write the updated descriptor table back at `data_offset`.
-9. Shrink the file extent using `effective_current_hdu_end`
-   (post-grow extent in the slow path, original in the fast
-   path): `shift_file_tail_backward_and_update_offsets` for
-   non-last HDUs (also bumps later HDUs' offsets down via the
-   shared `Arc<HduOffsets>` model so previously-issued handles
-   transparently see the post-shrink layout), `set_len` for
-   last HDU.
-10. PCOUNT update via the standard disk-write-before-commit
-    header rewrite + taint discipline.
-11. Compressed-image side also `cache.clear()`s the tile
-    cache (entries pointed at the old heap layout).
+Each HDU type has its own descriptor walk; everything else is shared, in
+`src/hdu_table/repack.rs`:
 
-**Scope limitations.**  All three sides reject the call up
-front when the file has a non-default `THEAP` (where
-`THEAP != NAXIS1*NAXIS2`) because repack writes the new heap
-at the default position and would corrupt a file with a
-custom layout.  rustfits never emits THEAP itself, so this
-only blocks repack on files written by other tools with a
-non-standard heap offset — workaround is to clone the file
-through a fresh `create_*` + write.
+1. **Walk** (per type).  Read the main table, which holds the
+   descriptors and is small next to the heap (`read_main_table`).  For
+   each live cell, in storage order, record a `HeapMove { old_off,
+   length, new_off }` and point the descriptor in the buffer at the new
+   offset.  All validation happens here, before anything is written.
+   - BINTABLE VLA (`repack_table_heap`): rows × VLA columns.
+   - ZIMAGE (`repack_compressed_heap`): tiles × `COMPRESSED_DATA` plus
+     the optional `GZIP_COMPRESSED_DATA` / `UNCOMPRESSED_DATA`.
+   - ZTABLE, fixed columns (`repack_compressed_table_heap`):
+     tiles × columns.
+2. **`compact_heap`** (shared).  Returns at once if `new_pcount ==
+   current_pcount`.  Otherwise:
+   - Sort the moves by `old_off` and decide whether they can be done in
+     place.  That needs, for every cell, `new_off <= old_off` and
+     `new_off + length <=` the next cell's `old_off`.  The first
+     condition matters because `stream_copy_in_file` copies front to
+     back in 1 MiB chunks: a larger cell moving forward would overwrite
+     its own tail.  (It was missing through 0.1.9, which corrupted such
+     cells.)
+   - In place: `stream_copy_in_file` each cell.  This is the usual case
+     after assignments, which leave the orphans in front of the cells
+     written last.
+   - Otherwise: `grow_file_to_at_least(main + current_pcount +
+     new_pcount)` for working space after the heap, copy each cell to
+     its new offset there, then copy the whole new heap back in one
+     front-to-back pass (the destination is lower, so that is safe).
+3. **`finish_heap_repack`** (shared).  Write the main table,
+   `resize_data_section` from the size the data has now (including the
+   working space) to `main + new_pcount`, `write_data_fill`, then update
+   PCOUNT with the usual disk-write-before-commit header rewrite.
+4. The compressed HDUs clear their tile cache.
 
-**Implementation.**  `repack_table_heap` in
-`src/hdu_table/write_vla.rs` (BINTABLE VLA);
-`repack_compressed_heap` in
-`src/hdu_image_compressed/repack.rs` (ZIMAGE);
-`repack_compressed_table_heap` in
-`src/hdu_table_compressed/repack.rs` (ZTABLE).  Same
-algorithm shape, different descriptor-column enumeration:
-BINTABLE VLA iterates every VLA column per row; ZIMAGE
-iterates the primary `COMPRESSED_DATA` column plus the
-optional `GZIP_COMPRESSED_DATA` and `UNCOMPRESSED_DATA`
-fallbacks (each with its own `inner_byte_width`); ZTABLE
-iterates per-(tile, col) descriptor positions.
-Validate-then-mutate (descriptor sanity checked before any
-write); mid-write failures taint the file.  Pre-write
-failures (THEAP rejection, locks) don't taint.
+**ZTABLE with VLA columns** (`repack_compressed_table_heap_vla`) has a
+second level of descriptors inside gzip-compressed blobs, so the new
+heap can't be planned from the main table alone.  It always builds the
+new heap in the working space, re-compressing each blob, copies it back
+and then calls `finish_heap_repack`.  A descriptor error found partway
+leaves the data section larger than the header says; this path should
+validate first (not done yet).
 
-**Tests.**  `tests/test_table_vla_repack.py` (9 cases: drop
-orphans, shrink last HDU, no-op compact, no-op non-VLA,
-multiple VLA columns, mixed fixed+VLA, non-last shift
-exercising slow path, all-empty cells, repack→setitem→repack).
-`tests/test_image_compressed_repack.py` (12 cases: 11 from
-the original test set + 1 new slow-path test exercising the
-non-last-HDU slow-path branch end-to-end, with a setitem
-pattern engineered to force fast-path safety to fail and
-staging to overflow the current padded extent — the test
-that would have caught the slow-path bugs in the original
-ZIMAGE rewrite if it had existed earlier).
+**THEAP.**  All of them refuse a file whose `THEAP` is not
+`NAXIS1 * NAXIS2` (`require_default_theap`), because the new heap is
+written right after the main table.  rustfits never writes THEAP, so
+this only affects files from other tools.  `insert_column` /
+`delete_column` have the same guard.
 
-**Peak RSS scaling: constant ~50 MB across all three
-flavors** (as of 2026-05-31).  All three repack paths share
-the same streaming + staging implementation:
+**Memory.**  The main table, 24 bytes per live cell, and one 1 MiB
+buffer: about 50 MB peak RSS regardless of heap size.  Before
+2026-05-31 the VLA and ZIMAGE repacks read the whole heap into RAM
+(1 GB heap: ~1 GB / 451 ms → 50 MB / 94 ms for VLA, ~1.79 GB / 819 ms →
+50 MB / 190 ms for ZIMAGE; `perf/perf-table-repack.py`,
+`perf/perf-compressed-image-repack.py`).
 
-- Walk the descriptor table (small).
-- Build a `MovePlan { old_off, length, new_off }` vector.
-- Sort by `old_off`.
-- Fast path: stream-copy live bytes in 1 MiB chunks in place
-  when writes can't clobber unread regions.
-- Slow path: stage past the heap end (shifting trailing HDUs
-  forward if non-last via `grow_file_to_at_least`), copy
-  live cells to staging, back-copy to final positions.
-- Write the updated descriptor table.
-- Shrink the file extent.
-
-Implementations:
-- `repack_table_heap` in `src/hdu_table/write_vla.rs` —
-  BINTABLE VLA columns.
-- `repack_compressed_heap` in
-  `src/hdu_image_compressed/repack.rs` — ZIMAGE.
-- `repack_compressed_table_heap` in
-  `src/hdu_table_compressed/repack.rs` — ZTABLE.
-
-Shared primitives in `src/common.rs`:
-- `stream_copy_in_file` — chunked in-file read-then-write copy.
-- `grow_file_to_at_least` — allocates staging room, shifting
-  later HDUs forward via `shift_file_tail_and_update_offsets`
-  when needed (bare `set_len` would silently overwrite a
-  trailing HDU's bytes).
-
-Pre-rewrite (before 2026-05-31) BINTABLE-VLA and ZIMAGE both
-read the whole heap into a `Vec<u8>` (~1.05× and ~1.5× PCOUNT
-peak RSS respectively).  The rewrite was driven by an
-in-place modify-large-compressed-image workflow that needed
-repack on a memory-constrained worker.  Per
-`perf/perf-table-repack.py` and
-`perf/perf-compressed-image-repack.py`: 1 GB heap before vs
-after was ~1 GB / 451 ms → 50 MB / 94 ms (BINTABLE VLA) and
-~1.79 GB / 819 ms → 50 MB / 190 ms (ZIMAGE).
+**Tests.**  `tests/test_table_vla_repack.py`,
+`tests/test_image_compressed_repack.py`,
+`tests/test_table_compressed_repack.py`,
+`tests/test_table_compressed_vla_repack.py`, the THEAP refusal in
+`tests/test_hdu_repack.py`, and the `*-repack*` cases in
+`tests/test_hdu_resize_mid_file.py`, which cover both routes of
+`compact_heap` with and without HDUs after the target.

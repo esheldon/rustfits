@@ -29,12 +29,10 @@ use std::sync::atomic::Ordering;
 
 use crate::common::{
     check_not_tainted, lock_file, parse_keyword,
-    shift_file_tail_and_update_offsets,
-    shift_file_tail_backward_and_update_offsets,
-    write_data_fill, zero_fill_range, FileHandle, RawBuffer, TaintFlag,
+    resize_data_section, write_data_fill, FileHandle, RawBuffer,
+    TaintFlag,
 };
 use crate::hdu::HDU;
-use crate::hdu_image::round_up_to_block;
 use crate::header::{card_int, card_string, card_uint, rewrite_header_to_disk};
 
 use super::columns::{bytes_per_element, parse_columns, Column};
@@ -875,57 +873,10 @@ fn grow_or_shrink_data_extent(
     old_data_bytes: u64,
     new_data_bytes: u64,
 ) -> PyResult<()> {
-    let current_padded = round_up_to_block(old_data_bytes);
-    let new_padded = round_up_to_block(new_data_bytes);
-    if new_padded == current_padded {
-        return write_data_fill(
-            &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
-        );
-    }
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
-    let file_len = {
-        let g = lock_file(&super_.file)?;
-        let f = g.as_ref()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.len()
-            .map_err(|e| PyIOError::new_err(e.to_string()))?
-    };
-    if new_padded > current_padded {
-        let delta = new_padded - current_padded;
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted)?;
-            zero_fill_range(
-                &super_.file, current_hdu_end, delta, &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end).map_err(|e| {
-                super_.tainted.store(true, Ordering::Release);
-                PyIOError::new_err(format!(
-                    "schema edit: set_len failed: {}; close + reopen", e))
-            })?;
-        }
-    } else {
-        let delta = current_padded - new_padded;
-        if file_len > current_hdu_end {
-            shift_file_tail_backward_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end).map_err(|e| {
-                super_.tainted.store(true, Ordering::Release);
-                PyIOError::new_err(format!(
-                    "schema edit: set_len failed: {}; close + reopen", e))
-            })?;
-        }
-    }
+    resize_data_section(
+        &super_.file, &super_.layout, data_offset,
+        old_data_bytes, new_data_bytes, &super_.tainted,
+    )?;
     write_data_fill(
         &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
     )
@@ -1248,7 +1199,7 @@ fn parse_tdim_for_encode(s: &str) -> PyResult<Vec<usize>> {
 }
 
 // --------------------------------------------------------------------
-// THEAP guard (shared with repack)
+// THEAP guard (repack has the same one in `repack.rs`)
 // --------------------------------------------------------------------
 
 fn reject_non_default_theap(

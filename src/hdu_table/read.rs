@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PySlice, PyTuple};
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::common::{lock_file, parse_keyword, FileHandle, RawBuffer};
+use crate::common::{lock_file, FileHandle, RawBuffer};
 
 use super::columns::{
     bytes_per_element, byteswap_unit, scaled_output_dtype, scaling_kind,
@@ -546,17 +546,6 @@ struct VarCell {
     col_idx: usize,
     nelements: i64,
     heap_offset: i64,
-}
-
-// Parse THEAP and compute the heap base offset (relative to the start
-// of the data section).  THEAP is allowed to be 0 / missing, in which
-// case the heap starts immediately after the main row block at offset
-// NAXIS1 * NAXIS2.
-pub(crate) fn heap_base_in_data(cards: &[String]) -> u64 {
-    let naxis1 = parse_keyword(cards, "NAXIS1").unwrap_or(0).max(0) as u64;
-    let naxis2 = parse_keyword(cards, "NAXIS2").unwrap_or(0).max(0) as u64;
-    let theap = parse_keyword(cards, "THEAP").unwrap_or(0);
-    if theap > 0 { theap as u64 } else { naxis1.saturating_mul(naxis2) }
 }
 
 // Pull the big-endian (nelements, heap_offset) descriptor from a row's

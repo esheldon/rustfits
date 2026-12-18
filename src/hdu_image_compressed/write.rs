@@ -10,9 +10,9 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::types::{PyBytes, PySlice, PyTuple};
 
 use crate::common::{
-    check_not_tainted, lock_file, parse_keyword, parse_string_keyword,
-    shift_file_tail_and_update_offsets,
-    FileHandle, FileLayout, HduOffsets, TaintFlag, BLOCK_SIZE,
+    check_not_tainted, grow_data_section, lock_file, parse_keyword,
+    parse_string_keyword, FileHandle, FileLayout, HduOffsets,
+    TaintFlag, BLOCK_SIZE,
 };
 use crate::header::rewrite_header_to_disk;
 use crate::hdu_image::{
@@ -829,6 +829,8 @@ pub(crate) fn write_compressed_image_data(
         descriptor_size
     };
     let main_bytes = row_width.saturating_mul(n_tiles);
+    let old_pcount =
+        parse_keyword(cards, "PCOUNT").unwrap_or(0).max(0) as u64;
     let new_data_size = main_bytes.saturating_add(total_heap_bytes);
     let new_padded = if new_data_size == 0 {
         0
@@ -836,68 +838,12 @@ pub(crate) fn write_compressed_image_data(
         new_data_size.div_ceil(BLOCK_SIZE as u64)
             * BLOCK_SIZE as u64
     };
-    // Current data extent = file size between data_offset and the next
-    // HDU's header_offset (or EOF if this is the last HDU).  We can
-    // approximate via "is the data section padded enough?" — we know
-    // the HDU's allocated size from layout/EOF.
-    let current_hdu_end = {
-        let guard = layout.hdus.lock()
-            .map_err(|_| PyIOError::new_err("layout lock poisoned"))?;
-        // Find this HDU's index by matching offsets.  We don't have
-        // an index passed in, but Arc equality works since they share.
-        let mut found_next: Option<u64> = None;
-        let mut found_self = false;
-        for h in guard.iter() {
-            if found_self {
-                found_next = Some(h.header_offset());
-                break;
-            }
-            if Arc::ptr_eq(h, offsets) {
-                found_self = true;
-            }
-        }
-        match found_next {
-            Some(end) => end,
-            None => {
-                // Last HDU — current_hdu_end is the file length.
-                let g = lock_file(file_handle)?;
-                let f = g.as_ref()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.len()
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?
-            }
-        }
-    };
-    let current_padded_data = current_hdu_end.saturating_sub(data_offset);
-    let new_hdu_end = data_offset + new_padded;
 
     // ----- grow if needed -----
-    if new_padded > current_padded_data {
-        let delta = new_padded - current_padded_data;
-        // file_len lets us tell if there are bytes after this HDU
-        // that need to be shifted forward.
-        let file_len = {
-            let g = lock_file(file_handle)?;
-            let f = g.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            // Non-last HDU — shift the tail forward; later HDU
-            // offsets bump via the shared FileLayout.
-            shift_file_tail_and_update_offsets(
-                file_handle, layout, current_hdu_end, delta, tainted,
-            )?;
-        } else {
-            // Last HDU — extend the file in place.
-            let mut g = lock_file(file_handle)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        file_handle, layout, data_offset,
+        main_bytes + old_pcount, new_data_size, tainted,
+    )?;
 
     // ----- write descriptors + heap -----
     {
@@ -1616,36 +1562,6 @@ pub(crate) fn extend_compressed_image_data(
         new_data_size.div_ceil(BLOCK_SIZE as u64)
             * BLOCK_SIZE as u64
     };
-    let current_hdu_end = {
-        let guard = layout
-            .hdus
-            .lock()
-            .map_err(|_| PyIOError::new_err("layout lock poisoned"))?;
-        let mut found_next: Option<u64> = None;
-        let mut found_self = false;
-        for h in guard.iter() {
-            if found_self {
-                found_next = Some(h.header_offset());
-                break;
-            }
-            if Arc::ptr_eq(h, offsets) {
-                found_self = true;
-            }
-        }
-        match found_next {
-            Some(end) => end,
-            None => {
-                let g = lock_file(file_handle)?;
-                let f = g
-                    .as_ref()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.len()
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?
-            }
-        }
-    };
-    let current_padded_data = current_hdu_end.saturating_sub(data_offset);
-    let new_hdu_end = data_offset + new_padded;
 
     // ----- read existing heap into RAM -----
     // (main_buf was already read earlier so quantized boundary
@@ -1732,33 +1648,10 @@ pub(crate) fn extend_compressed_image_data(
     }
 
     // ----- grow the file if needed -----
-    if new_padded > current_padded_data {
-        let delta = new_padded - current_padded_data;
-        let file_len = {
-            let g = lock_file(file_handle)?;
-            let f = g
-                .as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                file_handle,
-                layout,
-                current_hdu_end,
-                delta,
-                tainted,
-            )?;
-        } else {
-            let mut g = lock_file(file_handle)?;
-            let f = g
-                .as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        file_handle, layout, data_offset,
+        old_main_bytes + old_pcount, new_data_size, tainted,
+    )?;
 
     // ----- write the new layout to disk -----
     {
@@ -2413,65 +2306,12 @@ pub(crate) fn setitem_compressed_image(
         new_data_size.div_ceil(BLOCK_SIZE as u64)
             * BLOCK_SIZE as u64
     };
-    let current_hdu_end = {
-        let guard = layout
-            .hdus
-            .lock()
-            .map_err(|_| PyIOError::new_err("layout lock poisoned"))?;
-        let mut found_next: Option<u64> = None;
-        let mut found_self = false;
-        for h in guard.iter() {
-            if found_self {
-                found_next = Some(h.header_offset());
-                break;
-            }
-            if Arc::ptr_eq(h, offsets) {
-                found_self = true;
-            }
-        }
-        match found_next {
-            Some(end) => end,
-            None => {
-                let g = lock_file(file_handle)?;
-                let f = g
-                    .as_ref()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.len()
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?
-            }
-        }
-    };
-    let current_padded_data = current_hdu_end.saturating_sub(data_offset);
-    let new_hdu_end = data_offset + new_padded;
 
     // ----- grow file if needed -----
-    if new_padded > current_padded_data {
-        let delta = new_padded - current_padded_data;
-        let file_len = {
-            let g = lock_file(file_handle)?;
-            let f = g
-                .as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                file_handle,
-                layout,
-                current_hdu_end,
-                delta,
-                tainted,
-            )?;
-        } else {
-            let mut g = lock_file(file_handle)?;
-            let f = g
-                .as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        file_handle, layout, data_offset,
+        main_bytes + old_pcount, new_data_size, tainted,
+    )?;
 
     // ----- write updated main + appended heap to disk -----
     {

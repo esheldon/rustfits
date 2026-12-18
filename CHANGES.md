@@ -9,6 +9,11 @@
   or more assignments to cells or tiles, if they made the data stored
   before the large one longer.  All earlier versions are affected, and
   the overwritten values can't be recovered from the file.
+- `repack()` on a compressed table now refuses a file whose `THEAP`
+  puts the heap somewhere other than right after the main table, as it
+  already did for other HDU types.  Before, it corrupted such a file.
+  rustfits never writes `THEAP`, so this only affects files from other
+  tools.
 - Deleting header keys, deleting table columns or shortening a long
   string value could leave a file that can't be read, because the header
   then needed fewer 2880-byte blocks.  Deleting one key was enough if

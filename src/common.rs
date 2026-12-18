@@ -489,7 +489,7 @@ pub(crate) fn shift_file_tail_and_update_offsets(
 // "back-to-front copy" argument in shift_file_tail's doc-comment); we
 // must overwrite those bytes with zeros so reading the now-grown image
 // returns FITS-conforming padding rather than stray header bytes.
-pub(crate) fn zero_fill_range(
+fn zero_fill_range(
     file_handle: &FileHandle,
     start: u64,
     len: u64,
@@ -567,6 +567,95 @@ pub(crate) fn fill_range(
         ))
     })?;
     Ok(())
+}
+
+// Change the size of an HDU's data section from `old_data_bytes` to
+// `new_data_bytes`.  Both are rounded up to whole 2880-byte blocks, and
+// nothing happens if the number of blocks stays the same.
+//
+// Whatever follows the HDU moves with the end of its data: the later
+// HDUs, whose offsets in `layout` are updated, or other bytes after the
+// last HDU.  If nothing follows, the file is extended or truncated.
+// The HDU's own offsets don't change.
+//
+// The bytes added by growing are zeros.  This function doesn't touch
+// the fill between the end of the data and the end of its last block:
+// call `write_data_fill` after an operation that can leave old data
+// there.
+//
+// `old_data_bytes` must be the size the data section has in the file
+// now: the size the header gives (for tables, NAXIS1 * NAXIS2 + PCOUNT),
+// or more after `grow_file_to_at_least`.
+//
+// Taint: failing to extend the file doesn't taint, because nothing has
+// changed yet.  Every other failure does.
+pub(crate) fn resize_data_section(
+    file: &FileHandle,
+    layout: &FileLayout,
+    data_offset: u64,
+    old_data_bytes: u64,
+    new_data_bytes: u64,
+    tainted: &TaintFlag,
+) -> PyResult<()> {
+    let old_end = data_offset
+        + crate::hdu_image::round_up_to_block(old_data_bytes);
+    let new_end = data_offset
+        + crate::hdu_image::round_up_to_block(new_data_bytes);
+    if new_end == old_end {
+        return Ok(());
+    }
+    let file_len = {
+        let g = lock_file(file)?;
+        let f = g.as_ref()
+            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
+        f.len().map_err(|e| PyIOError::new_err(e.to_string()))?
+    };
+    if file_len <= old_end {
+        // Nothing follows the data.
+        let mut g = lock_file(file)?;
+        let f = g.as_mut()
+            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
+        return f.set_len(new_end).map_err(|e| {
+            if new_end > old_end {
+                PyIOError::new_err(e.to_string())
+            } else {
+                tainted.store(true, Ordering::Release);
+                PyIOError::new_err(format!(
+                    "set_len failed while shrinking an HDU: {}; \
+                     close + reopen", e))
+            }
+        });
+    }
+    if new_end > old_end {
+        let delta = new_end - old_end;
+        shift_file_tail_and_update_offsets(
+            file, layout, old_end, delta, tainted)?;
+        // The gap still holds the start of what was moved.
+        zero_fill_range(file, old_end, delta, tainted)
+    } else {
+        shift_file_tail_backward_and_update_offsets(
+            file, layout, old_end, old_end - new_end, tainted)
+    }
+}
+
+// Make room for an HDU's data to grow from `old_data_bytes` to
+// `new_data_bytes`: `resize_data_section`, except that nothing happens
+// if the new size is smaller.  For writes, which keep the space the HDU
+// already has.
+pub(crate) fn grow_data_section(
+    file: &FileHandle,
+    layout: &FileLayout,
+    data_offset: u64,
+    old_data_bytes: u64,
+    new_data_bytes: u64,
+    tainted: &TaintFlag,
+) -> PyResult<()> {
+    if new_data_bytes <= old_data_bytes {
+        return Ok(());
+    }
+    resize_data_section(
+        file, layout, data_offset, old_data_bytes, new_data_bytes, tainted,
+    )
 }
 
 // Grow an HDU's data section so it covers at least `min_bytes`
@@ -731,7 +820,7 @@ pub(crate) fn stream_copy_in_file(
 // NOT taint — the file is untouched.  Failures inside the loop, the
 // post-loop flush, or the final set_len DO taint — the file may be
 // inconsistent and the user must close + reopen.
-pub(crate) fn shift_file_tail_backward_and_update_offsets(
+fn shift_file_tail_backward_and_update_offsets(
     file_handle: &FileHandle,
     layout: &FileLayout,
     old_after_offset: u64,

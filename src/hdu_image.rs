@@ -12,11 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 
 use crate::common::{
-    byteswap_in_place, lock_file, parse_keyword, parse_keyword_float,
-    parse_string_keyword,
-    shift_file_tail_and_update_offsets, zero_fill_range,
-    FileHandle, FileLayout, HduOffsets, RawBuffer, TaintFlag,
-    BLOCK_SIZE, CARDS_PER_BLOCK, CARD_SIZE,
+    byteswap_in_place, grow_data_section, lock_file, parse_keyword,
+    parse_keyword_float, parse_string_keyword, FileHandle,
+    FileLayout, HduOffsets, RawBuffer, TaintFlag, BLOCK_SIZE,
+    CARDS_PER_BLOCK, CARD_SIZE,
 };
 use crate::hdu::HDU;
 use crate::header::{card_int, rewrite_header_to_disk};
@@ -456,12 +455,8 @@ impl ImageHDU {
         let bpp = expected_size;
         let current_data_size: u64 = current_hdu_shape.iter().product::<u64>() * bpp;
         let new_data_size: u64 = new_hdu_shape.iter().product::<u64>() * bpp;
-        let current_padded = round_up_to_block(current_data_size);
-        let new_padded = round_up_to_block(new_data_size);
 
         let data_offset = super_.offsets.data_offset();
-        let current_hdu_end = data_offset + current_padded;
-        let new_hdu_end = data_offset + new_padded;
 
         // Dispatch by whether this HDU is the last thing on disk.  Last HDU:
         // just set_len (zero-extends).  Non-last: shift the tail forward to
@@ -469,31 +464,11 @@ impl ImageHDU {
         // first delta bytes of the shifted tail — see shift_file_tail's
         // doc-comment).  Both branches end with the file sized to hold the
         // new HDU; the subsequent header+data writes treat the cases the same.
-        if new_hdu_end > current_hdu_end {
-            let delta = new_hdu_end - current_hdu_end;
-            let file_len = {
-                let guard = lock_file(&super_.file)?;
-                let file = guard.as_ref()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                file.len()
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?
-            };
-            if file_len > current_hdu_end {
-                shift_file_tail_and_update_offsets(
-                    &super_.file, &super_.layout,
-                    current_hdu_end, delta, &super_.tainted,
-                )?;
-                zero_fill_range(
-                    &super_.file, current_hdu_end, delta, &super_.tainted,
-                )?;
-            } else {
-                let mut guard = lock_file(&super_.file)?;
-                let file = guard.as_mut()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                file.set_len(new_hdu_end)
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?;
-            }
-        }
+        grow_data_section(
+            &super_.file, &super_.layout, data_offset,
+            current_data_size, new_data_size,
+            &super_.tainted,
+        )?;
 
         // Disk-write-before-commit: build the candidate cards on a clone,
         // write to disk under the file lock (taint on mid-write failure),

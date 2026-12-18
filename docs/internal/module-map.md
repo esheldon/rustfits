@@ -21,8 +21,11 @@ else stays private to its file.
   are `Arc<Vec<u8>>` so callers clone the Arc out under the lock and
   decode work runs lock-free.
 - `src/common.rs` — `FileHandle`, `TaintFlag`, `HduOffsets`, `FileLayout`,
-  `lock_file`, `check_not_tainted`, `shift_file_tail_and_update_offsets`,
-  `zero_fill_range`, `BLOCK_SIZE`/`CARD_SIZE`/`CARDS_PER_BLOCK`,
+  `lock_file`, `check_not_tainted`, `resize_data_section` /
+  `grow_data_section` (every data-section resize; built on
+  `shift_file_tail_and_update_offsets` and its backward mirror),
+  `write_data_fill`, `grow_file_to_at_least`, `stream_copy_in_file`,
+  `BLOCK_SIZE`/`CARD_SIZE`/`CARDS_PER_BLOCK`,
   `parse_keyword`, `parse_string_keyword`, `byteswap_in_place`,
   `RawBuffer`.  File primitives plus the shared byte-shift helper that
   the header-grow path (and the future image/table data-grow paths) all
@@ -58,7 +61,8 @@ else stays private to its file.
     walking, descriptor/heap byte readers.
   - `write.rs` — per-tile encode (int / float / quantized), bulk
     write, `extend`, `__setitem__`, descriptor-buffer helpers.
-  - `repack.rs` — heap repack (drop orphans + shrink file).
+  - `repack.rs` — heap repack: the descriptor walk; the rest is
+    `compact_heap` in `hdu_table/repack.rs`.
   - `checksum.rs` — ZHECKSUM/ZDATASUM over the equivalent
     uncompressed-image bytes.
   Imports the shared `crate::zimage::tile_io::DEFAULT_TILE_CACHE_BYTES`.
@@ -104,7 +108,12 @@ else stays private to its file.
     `serialize_vla_cell`), `FixedColInfo` / `VlaColInfo` strip
     builders (`build_fixed_col_info`, `fill_main_row`,
     `write_vla_data_range`), `write_vla_aware` + `append_vla_aware`
-    dispatchers, and `repack_table_heap`.
+    dispatchers.
+  - `repack.rs` — `repack_table_heap`, and the heap compaction all
+    three repacks share: `HeapMove`, `compact_heap` (move the cells in
+    place or through space after the heap), `finish_heap_repack`
+    (write the main table, shrink, fill, PCOUNT), `read_main_table`,
+    `require_default_theap`.
   - `setitem.rs` — top-level `__setitem__` machinery: `SetItemKey`
     enum + `classify_setitem_key`, the cross-cutting cases
     (`setitem_fancy_rows`, `setitem_multi_columns`, `setitem_cell` +
@@ -157,8 +166,9 @@ else stays private to its file.
     ZPCOUNT / VLA-tile encode helpers.
   - `append.rs` — merge-into-partial-last-tile (fixed + VLA), heap
     relocation, existing-tile decode.
-  - `repack.rs` — fixed + VLA dual-descriptor heap repack + the
-    chunked in-file copy primitive.
+  - `repack.rs` — fixed + VLA dual-descriptor heap repack.  The fixed
+    path walks descriptors and calls `compact_heap`; the VLA path
+    builds the new heap itself and calls `finish_heap_repack`.
   - `setitem.rs` — the shared per-tile column writer + VLA tile
     writer + `SetItemCtx` + the row/value coercion + resolution
     helpers.

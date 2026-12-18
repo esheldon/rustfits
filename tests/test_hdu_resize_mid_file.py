@@ -163,6 +163,18 @@ def _vla_repack(hdu):
     return expected
 
 
+def _vla_repack_moving_forward(hdu):
+    # A longer cell in row 0 pushes the cells behind it to higher
+    # offsets, which repack can't do in place.
+    expected = _vla(size=300)
+    expected["v"][0] = np.arange(2000, dtype="i4")
+    expected["v"][20:] = _cells(20, 1)
+    hdu["v"][0] = expected["v"][0]
+    hdu["v"][20:] = expected["v"][20:]
+    hdu.repack()
+    return expected
+
+
 def _create_fixed(fits):
     fits.write_table(_fixed(), extname="target")
 
@@ -267,6 +279,31 @@ def _zimage_repack(hdu):
     return np.zeros((20, 60), dtype="i4")
 
 
+def _zimage_rows():
+    """Noise, except that the first rows compress to almost nothing."""
+    data = _noise((40, 200))
+    data[:5] = 0
+    return data
+
+
+def _create_zimage_rows(fits):
+    fits.write_image(
+        _zimage_rows(), compress=rustfits.Gzip2(), extname="target"
+    )
+
+
+def _zimage_repack_moving_forward(hdu):
+    # The first tiles get longer, so the tiles behind them move to
+    # higher offsets, which repack can't do in place.
+    expected = _zimage_rows()
+    expected[:5] = _noise((5, 200), seed=3)
+    expected[20:] = 0
+    hdu[:5, :] = expected[:5]
+    hdu[20:, :] = expected[20:]
+    hdu.repack()
+    return expected
+
+
 def _ztable_data(nrows=600, seed=0):
     out = np.zeros(nrows, dtype=[("id", "i4"), ("y", "i4", (4,))])
     out["id"] = np.arange(nrows)
@@ -316,6 +353,18 @@ def _ztable_repack(hdu):
     return data
 
 
+def _ztable_repack_moving_forward(hdu):
+    # The first tile of "id" gets longer, so the tiles behind it move
+    # to higher offsets, which repack can't do in place.
+    expected = _ztable_data()
+    expected["id"][:100] = _noise(100, seed=5)
+    expected["y"][100:] = 0
+    hdu["id"][:100] = expected["id"][:100]
+    hdu["y"][100:] = expected["y"][100:]
+    hdu.repack()
+    return expected
+
+
 def _create_ztable_vla(fits):
     fits.write_table(
         _vla(size=100),
@@ -330,6 +379,31 @@ def _ztable_vla_append(hdu):
     more = _vla(size=300, start=1000)
     hdu.append(more)
     return np.concatenate([_vla(size=100), more])
+
+
+def _ztable_vla_noise():
+    data = _vla()
+    for i in range(NROWS):
+        data["v"][i] = _noise(1000, seed=i)
+    return data
+
+
+def _create_ztable_vla_noise(fits):
+    fits.write_table(
+        _ztable_vla_noise(),
+        var_dtypes={"v": "i4"},
+        compress=True,
+        ztilelen=10,
+        extname="target",
+    )
+
+
+def _ztable_vla_repack(hdu):
+    expected = _ztable_vla_noise()
+    expected["v"] = _cells(NROWS, 1)
+    hdu["v"] = expected["v"]
+    hdu.repack()
+    return expected
 
 
 def _header_grow(hdu):
@@ -348,6 +422,10 @@ CASES = {
     "vla-set-rows": (_create_vla, _vla_set_rows),
     "vla-insert-column": (_create_vla, _vla_insert_column),
     "vla-repack": (_create_vla_big, _vla_repack),
+    "vla-repack-moving-forward": (
+        _create_vla_big,
+        _vla_repack_moving_forward,
+    ),
     "table-append": (_create_fixed, _fixed_append),
     "table-insert-column": (_create_fixed, _fixed_insert_column),
     "table-delete-column": (_create_fixed_wide, _fixed_delete_column),
@@ -359,19 +437,32 @@ CASES = {
     "zimage-extend": (_create_zimage, _zimage_extend),
     "zimage-setitem": (_create_zimage, _zimage_setitem),
     "zimage-repack": (_create_zimage, _zimage_repack),
+    "zimage-repack-moving-forward": (
+        _create_zimage_rows,
+        _zimage_repack_moving_forward,
+    ),
     "ztable-write": (_create_ztable_unwritten, _ztable_write),
     "ztable-append": (_create_ztable, _ztable_append),
     "ztable-setitem": (_create_ztable, _ztable_setitem),
     "ztable-repack": (_create_ztable, _ztable_repack),
+    "ztable-repack-moving-forward": (
+        _create_ztable,
+        _ztable_repack_moving_forward,
+    ),
     "ztable-vla-append": (_create_ztable_vla, _ztable_vla_append),
+    "ztable-vla-repack": (_create_ztable_vla_noise, _ztable_vla_repack),
     "header-grow": (_create_fixed, _header_grow),
 }
 SHRINKS = {
     "vla-repack",
+    "vla-repack-moving-forward",
     "table-delete-column",
     "ascii-delete-column",
     "zimage-repack",
+    "zimage-repack-moving-forward",
     "ztable-repack",
+    "ztable-repack-moving-forward",
+    "ztable-vla-repack",
 }
 
 

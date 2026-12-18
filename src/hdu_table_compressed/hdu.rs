@@ -1030,6 +1030,13 @@ impl CompressedTableHDU {
     /// (last HDU: ``set_len``; non-last HDU: trailing HDUs shift
     /// backward in lockstep).  No-op for an already-compact
     /// heap.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the file has a ``THEAP`` that puts the heap somewhere
+    ///     other than right after the main table.  rustfits never
+    ///     writes such files.
     fn repack(slf: PyRef<'_, Self>) -> PyResult<()> {
         check_not_in_context(&slf.pending)?;
         let cache = Arc::clone(&slf.cache);
