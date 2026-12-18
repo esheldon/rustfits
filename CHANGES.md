@@ -9,6 +9,22 @@
   or more assignments to cells or tiles, if they made the data stored
   before the large one longer.  All earlier versions are affected, and
   the overwritten values can't be recovered from the file.
+- A failed `repack()` could leave a file that can't be opened.  It
+  happened for a compressed table with variable-length columns when a
+  tile was damaged: the working space `repack()` uses stayed in the
+  file after the error.  The table's data was not changed, but the
+  header no longer matched the file.  The space is now given back, and
+  the file is left as it was.
+- Files with whole 2880-byte blocks after the last HDU could not be
+  opened.  The FITS standard allows such blocks if they don't start
+  with `XTENSION`; zero padding from tape blocking is the usual case.
+  They are now ignored, as fitsio does.  A block that starts with
+  `XTENSION` or `SIMPLE` is still read as a header, and an error if it
+  is not one.
+- Adding an HDU to a file that had bytes after its last HDU wrote the
+  new HDU after those bytes.  If they were not a whole block, the file
+  could not be opened again and other tools did not see the new HDU.
+  The new HDU now replaces them, as in cfitsio.
 - `repack()` on a compressed table now refuses a file whose `THEAP`
   puts the heap somewhere other than right after the main table, as it
   already did for other HDU types.  Before, it corrupted such a file.

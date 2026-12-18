@@ -6,7 +6,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
 use crate::common::{
-    grow_file_to_at_least, lock_file, parse_keyword, stream_copy_in_file,
+    grow_file_to_at_least, lock_file, parse_keyword, resize_data_section,
+    stream_copy_in_file, write_data_fill,
 };
 use crate::hdu::HDU;
 use crate::hdu_table::{
@@ -164,7 +165,6 @@ fn repack_compressed_table_heap_vla(
     current_pcount: u64,
     data_offset: u64,
 ) -> PyResult<()> {
-    let ncols = columns.len();
     let desc_bytes_u64 = (n_tiles * descriptor_row_width) as u64;
     let heap_start = data_offset + desc_bytes_u64;
     let ztilelen = parse_keyword(cards, "ZTILELEN")
@@ -175,12 +175,103 @@ fn repack_compressed_table_heap_vla(
     let mut desc_table =
         read_main_table(super_, data_offset, desc_bytes_u64)?;
 
+    // Stage the live bytes after the heap.  Until the copy back below,
+    // the table and its heap are untouched, so if staging stops on a
+    // bad descriptor or a blob that doesn't decompress, taking the
+    // working space away puts the file back as it was.  Leaving it
+    // would make the data section longer than the header says, and the
+    // file could not be opened again.
+    let heap_bytes = desc_bytes_u64 + current_pcount;
+    let mut reserved = heap_bytes;
+    let staged = stage_live_bytes(
+        super_, columns, &desc_table, n_tiles, descriptor_row_width,
+        current_pcount, data_offset, ztilelen, total_nrows, &mut reserved,
+    );
+    let (new_main_descs, new_pcount) = match staged {
+        Ok(staged) => staged,
+        Err(e) => {
+            if super_.tainted.load(Ordering::Acquire) {
+                return Err(e);
+            }
+            return match release_working_space(
+                super_, data_offset, reserved, heap_bytes,
+            ) {
+                Ok(()) => Err(e),
+                Err(e2) => Err(PyIOError::new_err(format!(
+                    "{}; then removing the working space after the heap \
+                     failed: {}", e, e2))),
+            };
+        }
+    };
+    let staging_start = heap_start + current_pcount;
+    const CHUNK: u64 = 1 << 20;
+    let mut copy_buf: Vec<u8> = Vec::new();
+
+    // Back-copy staging[0..new_pcount] → heap[0..new_pcount] in
+    // ONE chunked copy.  Front-to-back is safe: dst = heap_start
+    // + k, src = heap_start + current_pcount + k, so dst < src
+    // by current_pcount > 0 for every k.
+    if new_pcount > 0 {
+        stream_copy_in_file(
+            &super_.file, staging_start, heap_start, new_pcount,
+            &mut copy_buf, CHUNK, &super_.tainted,
+            "repack-vla: copy staging to heap",
+        )?;
+    }
+
+    // Rewrite descriptor table with new (offset, length).
+    for (tile_idx, col_idx, new_off, length) in &new_main_descs {
+        let desc_off = tile_idx * descriptor_row_width + col_idx * 16;
+        desc_table[desc_off..desc_off + 8]
+            .copy_from_slice(&(*length as i64).to_be_bytes());
+        desc_table[desc_off + 8..desc_off + 16]
+            .copy_from_slice(&(*new_off as i64).to_be_bytes());
+    }
+
+    // The staging area grew the data section to `reserved` bytes; this
+    // also takes it back.  ZPCOUNT is the size of the original heap,
+    // which repack doesn't change.
+    finish_heap_repack(
+        super_, data_offset, &desc_table, reserved, new_pcount,
+    )?;
+    cache.clear();
+    Ok(())
+}
+
+// Where a (tile, column) blob goes in the compacted heap:
+// (tile, column, offset, length).
+type NewDescriptor = (usize, usize, u64, u64);
+
+// Copy every live blob of a compressed table with variable-length
+// columns to working space after its heap, in (tile, column) order,
+// and return the new (tile, column, offset, length) descriptors and the
+// size of the compacted heap.  The table and the heap are only read.
+//
+// `reserved` is kept at the number of data bytes the file has room for,
+// so the caller can give the working space back if this fails.
+#[allow(clippy::too_many_arguments)]
+fn stage_live_bytes(
+    super_: &HDU,
+    columns: &[Column],
+    desc_table: &[u8],
+    n_tiles: usize,
+    descriptor_row_width: usize,
+    current_pcount: u64,
+    data_offset: u64,
+    ztilelen: usize,
+    total_nrows: usize,
+    reserved: &mut u64,
+) -> PyResult<(Vec<NewDescriptor>, u64)> {
+    let ncols = columns.len();
+    let desc_bytes_u64 = desc_table.len() as u64;
+    let heap_start = data_offset + desc_bytes_u64;
+
     // Move plan: for each (tile, col), the new (offset, length)
     // of its main-table descriptor pointing into the compacted
     // heap.  (0, 0) for any (tile, col) whose source descriptor
     // was already empty — preserves the encode_vla_column_tile
     // convention.
-    let mut new_main_descs: Vec<(usize, usize, u64, u64)> =
+    let mut new_main_descs: Vec<NewDescriptor> =
         Vec::with_capacity(n_tiles * ncols);
 
     let staging_start = heap_start + current_pcount;
@@ -231,6 +322,7 @@ fn repack_compressed_table_heap_vla(
                     &super_.file, &super_.layout, data_offset,
                     want_total, &super_.tainted,
                 )?;
+                *reserved = want_total;
                 stream_copy_in_file(
                     &super_.file, heap_start + old_offset,
                     staging_start + staging_cursor, old_length,
@@ -314,6 +406,7 @@ fn repack_compressed_table_heap_vla(
                     &super_.file, &super_.layout, data_offset,
                     want_total, &super_.tainted,
                 )?;
+                *reserved = want_total;
                 stream_copy_in_file(
                     &super_.file, heap_start + cvlastart_old,
                     staging_start + cvlastart_new, cvlalen,
@@ -339,6 +432,7 @@ fn repack_compressed_table_heap_vla(
                 &super_.file, &super_.layout, data_offset,
                 want_total, &super_.tainted,
             )?;
+            *reserved = want_total;
             {
                 let mut g = lock_file(&super_.file)?;
                 let f = g.as_mut()
@@ -359,38 +453,24 @@ fn repack_compressed_table_heap_vla(
         }
     }
 
-    let new_pcount = staging_cursor;
+    Ok((new_main_descs, staging_cursor))
+}
 
-    // Back-copy staging[0..new_pcount] → heap[0..new_pcount] in
-    // ONE chunked copy.  Front-to-back is safe: dst = heap_start
-    // + k, src = heap_start + current_pcount + k, so dst < src
-    // by current_pcount > 0 for every k.
-    if new_pcount > 0 {
-        stream_copy_in_file(
-            &super_.file, staging_start, heap_start, new_pcount,
-            &mut copy_buf, CHUNK, &super_.tainted,
-            "repack-vla: copy staging to heap",
-        )?;
-    }
-
-    // Rewrite descriptor table with new (offset, length).
-    for (tile_idx, col_idx, new_off, length) in &new_main_descs {
-        let desc_off = tile_idx * descriptor_row_width + col_idx * 16;
-        desc_table[desc_off..desc_off + 8]
-            .copy_from_slice(&(*length as i64).to_be_bytes());
-        desc_table[desc_off + 8..desc_off + 16]
-            .copy_from_slice(&(*new_off as i64).to_be_bytes());
-    }
-
-    // The staging area grew the data section; this also takes it back.
-    // ZPCOUNT is the size of the original heap, which repack doesn't
-    // change.
-    finish_heap_repack(
-        super_, data_offset, &desc_table,
-        desc_bytes_u64 + current_pcount + new_pcount, new_pcount,
+// Take back the working space a failed repack reserved after the heap,
+// and restore the fill it wrote over.
+fn release_working_space(
+    super_: &HDU,
+    data_offset: u64,
+    reserved: u64,
+    heap_bytes: u64,
+) -> PyResult<()> {
+    resize_data_section(
+        &super_.file, &super_.layout, data_offset,
+        reserved, heap_bytes, &super_.tainted,
     )?;
-    cache.clear();
-    Ok(())
+    write_data_fill(
+        &super_.file, data_offset, heap_bytes, 0, &super_.tainted,
+    )
 }
 
 // `stream_copy_in_file` moved to `src/common.rs` so the ZIMAGE-side

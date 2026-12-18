@@ -112,10 +112,31 @@ once per blob while the heap grows, and repack uses it for its working
 space.  It doesn't zero the gap, so those paths end with
 `write_data_fill`.
 
-**Bytes after the last HDU.**  A file can have bytes after its last HDU
-that are not a full header.  `resize_data_section` moves them with the
-end of the data, like later HDUs.  `grow_file_to_at_least` treats them
-as free space.
+**Bytes after the last HDU.**  A file can have bytes after its last
+HDU that are not FITS data: a partial block, or whole blocks that don't
+start with `XTENSION` (the standard's "special records", section 3.5 of
+FITS 4.0; zero padding from tape blocking is the usual case).
+`parse_hdus_from_file` stops at them and sets
+`FileLayout::trailing_bytes`.  A block that starts with `XTENSION` or
+`SIMPLE  ` is still parsed as a header, and an error if it isn't one.
+
+What happens to these bytes on edits is not specified, and the docs say
+so:
+
+- `resize_data_section` moves them with the end of the data, like later
+  HDUs.
+- `grow_file_to_at_least` treats them as free space, so a compressed
+  table's heap or repack's working space can grow over them.  What is
+  left is always the end of the original bytes, from a block boundary.
+- A new HDU removes them: `FITS::append_hdu_bytes` truncates the file
+  at the end of the last HDU first (as cfitsio does).  Written after
+  them, the HDU would be hidden from every reader, and misaligned if
+  they are not a whole block.  The end of the last HDU comes from its
+  header (`calculate_data_size`), and only when `trailing_bytes` is
+  set, so a file without such bytes takes the old path: the end of the
+  file.
+
+Tests: `tests/test_fits_trailing_bytes.py`.
 
 **Taint semantics:** failing to extend the file (`set_len` when
 growing) does NOT taint, because nothing has moved yet.  Any failure in
@@ -179,9 +200,15 @@ Each HDU type has its own descriptor walk; everything else is shared, in
 second level of descriptors inside gzip-compressed blobs, so the new
 heap can't be planned from the main table alone.  It always builds the
 new heap in the working space, re-compressing each blob, copies it back
-and then calls `finish_heap_repack`.  A descriptor error found partway
-leaves the data section larger than the header says; this path should
-validate first (not done yet).
+and then calls `finish_heap_repack`.  The staging loop
+(`stage_live_bytes`) only reads the table and the heap, so if it stops
+on a bad descriptor or a blob that doesn't decompress, the caller gives
+the working space back (`release_working_space`: `resize_data_section`
+to the old size, then `write_data_fill`, because the working space
+starts inside the fill) and the file is byte-for-byte what it was.
+Left in place, the working space makes the data section longer than
+the header says, and the file can't be opened again.  A tainting
+failure skips this.
 
 **THEAP.**  All of them refuse a file whose `THEAP` is not
 `NAXIS1 * NAXIS2` (`require_default_theap`), because the new heap is

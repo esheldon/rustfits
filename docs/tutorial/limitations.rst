@@ -102,6 +102,13 @@ Files and compression
   tile/HDU compression per HDU — see the compression sections of
   the image and table guides.
 
+* **Bytes after the last HDU are not preserved** *(by design)* —
+  the FITS standard allows other blocks after the last HDU (zero
+  padding from tape blocking is the usual case).  rustfits ignores
+  them when reading.  Adding an HDU removes them, so that the new
+  HDU directly follows the last one, and other changes to the file
+  may keep or overwrite them.
+
 * **Ranged remote reads are read-only and need server ``Range``
   support** *(by design)* — ``remote="ranged"`` requires the HTTP
   server to honor ``Range`` requests; a server that ignores them
