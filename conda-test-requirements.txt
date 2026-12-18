@@ -23,10 +23,16 @@
 # and to cross-check files rustfits writes.  conda-forge's fitsio
 # bundles its own cfitsio and does not pull this package in, so without
 # it those tests (88 as of 2026-12) skip.
+#
+# cfitsio is held below 4.8: 4.8.0 can't compress a float image with
+# the default dither seed, so its `fpack` fails on every float image
+# ("invalid ZDITHER0 value in file", exit status 158).  See
+# docs/internal/upstream-bugs.md, entry 17 (cfitsio issue #206).  Remove
+# the pin once a fixed release is on conda-forge.
 
 pytest
 fitsio
 astropy
 ruff
 aioftp
-cfitsio
+cfitsio<4.8

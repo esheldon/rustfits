@@ -1,6 +1,6 @@
 // VLA write paths: per-column input extraction, heap-layout planning,
 // per-cell serialization, the strip writer + descriptor builder,
-// write_vla_aware + append_vla_aware + repack_table_heap.
+// write_vla_aware + append_vla_aware.
 
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
@@ -9,20 +9,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
 use crate::common::{
-    check_not_tainted, lock_file, parse_keyword,
-    shift_file_tail_and_update_offsets,
-    shift_file_tail_backward_and_update_offsets, stream_copy_in_file,
-    write_data_fill, zero_fill_range,
-    FileHandle, RawBuffer, Storage,
+    grow_data_section, lock_file, parse_keyword, FileHandle,
+    RawBuffer, Storage,
 };
 use crate::hdu::HDU;
-use crate::hdu_image::round_up_to_block;
 use crate::header::{card_int, rewrite_header_to_disk};
 
 use super::columns::{
-    bytes_per_element, byteswap_unit, parse_columns, Column,
+    bytes_per_element, byteswap_unit, Column,
 };
-use super::read::{heap_base_in_data, read_descriptor};
 use super::write_fixed::{
     apply_transform_cell, set_pcount_in_cards,
 };
@@ -831,35 +826,12 @@ pub(crate) fn write_vla_aware(
     let main_bytes = (nrows * row_width) as u64;
     let current_data_bytes = main_bytes + current_pcount;
     let new_data_bytes = main_bytes + total_heap_bytes as u64;
-    let current_padded = round_up_to_block(current_data_bytes);
-    let new_padded = round_up_to_block(new_data_bytes);
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
 
-    if new_hdu_end > current_hdu_end {
-        let delta = new_hdu_end - current_hdu_end;
-        let file_len = {
-            let g = lock_file(&super_.file)?;
-            let f = g.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted)?;
-            zero_fill_range(
-                &super_.file, current_hdu_end, delta,
-                &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        &super_.file, &super_.layout, data_offset,
+        current_data_bytes, new_data_bytes,
+        &super_.tainted,
+    )?;
 
     let heap_offset_in_file = data_offset + main_bytes;
     write_vla_data_range(
@@ -964,10 +936,6 @@ pub(crate) fn append_vla_aware(
     let new_main_bytes = (new_nrows * row_width) as u64;
     let current_data_bytes = old_main_bytes + current_pcount;
     let new_data_bytes = new_main_bytes + new_pcount;
-    let current_padded = round_up_to_block(current_data_bytes);
-    let new_padded = round_up_to_block(new_data_bytes);
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
 
     // Read OLD heap before any byte movement: the upcoming new-main
     // write may overwrite part of the old heap's region in place.
@@ -989,29 +957,11 @@ pub(crate) fn append_vla_aware(
     // Grow data section if needed.  Last-HDU branch uses set_len;
     // non-last branch shifts and zero-fills the gap (mirrors the
     // fixed-table append path).
-    if new_hdu_end > current_hdu_end {
-        let delta = new_hdu_end - current_hdu_end;
-        let file_len = {
-            let g = lock_file(&super_.file)?;
-            let f = g.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted)?;
-            zero_fill_range(
-                &super_.file, current_hdu_end, delta, &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        &super_.file, &super_.layout, data_offset,
+        current_data_bytes, new_data_bytes,
+        &super_.tainted,
+    )?;
 
     // Write the appended main rows + new heap bytes.  Heap goes at
     // the NEW heap position, AFTER where the relocated old heap will
@@ -1053,317 +1003,6 @@ pub(crate) fn append_vla_aware(
         .position(|c| c.len() >= 6 && c[..6].trim() == "NAXIS2")
         .ok_or_else(|| PyValueError::new_err("header missing NAXIS2"))?;
     new_cards[naxis2_idx] = naxis2_card.trim_end().to_string();
-    set_pcount_in_cards(&mut new_cards, new_pcount);
-    rewrite_header_to_disk(
-        &super_.file, &super_.offsets, &super_.layout,
-        &new_cards, &super_.tainted,
-    )?;
-    cards_guard.commit(new_cards);
-    Ok(())
-}
-
-// Rebuild the heap with only the bytes that live descriptors point at,
-// dropping orphan bytes left behind by VLA __setitem__.  Reads main
-// rows + old heap into RAM, builds the compact new heap, writes them
-// back, and shrinks the file if the new padded extent is smaller than
-// the old.
-//
-// Validate-then-mutate: pre-write failures (THEAP nonstandard, lock,
-// metadata) don't taint.  Once any byte movement starts, failures
-// taint.  No-op for non-VLA tables and for already-compact heaps.
-pub(crate) fn repack_table_heap(super_: &HDU) -> PyResult<()> {
-    // Streaming + staging implementation: never reads the whole
-    // heap into RAM.  Walks the descriptor table (small), builds
-    // an (old_off, length, new_off) move-plan vector, sorts by
-    // old_off, fast-path stream-copies live cells in place when
-    // safe, slow-path stages past EOF otherwise.  Peak working
-    // memory: ~1 MiB chunk + descriptor table + move-plan vector
-    // (~40 bytes per live cell).  Mirrors the ZIMAGE + ZTABLE
-    // streaming repack pattern; shared primitive
-    // `stream_copy_in_file` lives in `src/common.rs`.
-    check_not_tainted(&super_.tainted)?;
-    let cards = super_.header_snapshot()?;
-    let columns = parse_columns(&cards)?;
-    if !any_var_column(&columns) {
-        return Ok(());
-    }
-    let nrows = parse_keyword(&cards, "NAXIS2")
-        .unwrap_or(0).max(0) as usize;
-    let row_width = parse_keyword(&cards, "NAXIS1")
-        .unwrap_or(0).max(0) as usize;
-    let current_pcount = parse_keyword(&cards, "PCOUNT")
-        .unwrap_or(0).max(0) as u64;
-    let data_offset = super_.offsets.data_offset();
-    if current_pcount == 0 || nrows == 0 {
-        return Ok(());
-    }
-
-    // Reject non-default THEAP — the read side would point at a heap
-    // start that differs from where repack writes the new heap.  Files
-    // rustfits creates never set THEAP, so this only blocks repack on
-    // files written by other tools with a non-default layout.
-    let theap_raw = parse_keyword(&cards, "THEAP").unwrap_or(0);
-    let main_bytes = (nrows as u64).saturating_mul(row_width as u64);
-    if theap_raw > 0 && (theap_raw as u64) != main_bytes {
-        return Err(PyValueError::new_err(format!(
-            "repack: file has non-default THEAP={} (main rows end at \
-             {}); repack would write the new heap at the default \
-             position and corrupt the file.  Workaround: rewrite the \
-             file through a fresh create_table_hdu + write",
-            theap_raw, main_bytes)));
-    }
-
-    // Read just the descriptor table (small: nrows * row_width
-    // bytes — typically a few KB to a few MB even for huge tables
-    // because row_width is the FIXED part, descriptors are 8 or
-    // 16 bytes each).
-    let mut main_buf = vec![0u8; nrows * row_width];
-    let heap_base = heap_base_in_data(&cards);
-    let heap_start = data_offset + heap_base;
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(data_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.read_exact(&mut main_buf)
-            .map_err(|e| PyIOError::new_err(format!(
-                "repack: read main table failed: {}", e)))?;
-    }
-
-    // Walk rows × VLA columns, build the move plan, and rewrite
-    // each descriptor in `main_buf` to point at its new compact
-    // position.  Empty descriptors (nelements == 0) are
-    // canonicalized to (0, 0) and don't contribute to plans.
-    struct MovePlan {
-        old_off: u64,
-        length: u64,
-        new_off: u64,
-    }
-    let mut plans: Vec<MovePlan> = Vec::new();
-    let mut new_cursor: u64 = 0;
-    for r in 0..nrows {
-        let row_off = r * row_width;
-        for col in &columns {
-            let Some(descriptor_kind) = col.var_kind else { continue; };
-            let desc_off = row_off + col.byte_offset;
-            let desc = &main_buf[desc_off..desc_off + col.byte_width];
-            let (nelements_s, old_off_s) =
-                read_descriptor(descriptor_kind, desc);
-            // Negative descriptor values indicate a bad file; reject
-            // up front rather than passing them through.
-            if nelements_s < 0 || old_off_s < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "repack: column '{}' row {}: descriptor has \
-                     negative field (nelements={}, offset={})",
-                    col.name, r, nelements_s, old_off_s)));
-            }
-            let nelements = nelements_s as u64;
-            let old_off = old_off_s as u64;
-            // X (bit-packed) VLA: nelements is the bit count;
-            // heap bytes per cell = ceil(nelements/8).  Other
-            // letters use a fixed element width.
-            let n_bytes = if col.tform_letter == 'X' {
-                nelements.div_ceil(8)
-            } else {
-                let elem_size = bytes_per_element(col.tform_letter)
-                    .unwrap_or(0) as u64;
-                nelements * elem_size
-            };
-            if old_off + n_bytes > current_pcount {
-                return Err(PyValueError::new_err(format!(
-                    "repack: column '{}' row {}: descriptor points \
-                     past heap end (offset+bytes={} > PCOUNT={})",
-                    col.name, r, old_off + n_bytes, current_pcount)));
-            }
-            // Empty cells stay (0, 0) — already that way in the
-            // descriptor by construction, but rewrite explicitly
-            // for canonicalization.
-            let new_off = new_cursor;
-            let dst = &mut main_buf[desc_off..desc_off + col.byte_width];
-            write_descriptor(
-                descriptor_kind, nelements as usize, new_off as usize, dst);
-            if n_bytes > 0 {
-                plans.push(MovePlan { old_off, length: n_bytes, new_off });
-                new_cursor += n_bytes;
-            }
-        }
-    }
-    let new_pcount = new_cursor;
-    if new_pcount == current_pcount {
-        // Already compact; nothing to do.
-        return Ok(());
-    }
-
-    // Sort plans by old_off so the in-place fast path reads
-    // sequentially without backtracking.
-    plans.sort_by_key(|p| p.old_off);
-
-    // Fast-path safety: for every adjacent pair `[i, i+1]` in
-    // sorted-by-old_off order, plan i's write region must end at
-    // or before plan i+1's read region (otherwise the write
-    // clobbers an unread cell).  Holds for the post-`__setitem__`
-    // orphan pattern (orphans before live tail) — every test
-    // case in `test_table_vla_repack.py` lays out this way.
-    let mut fast_path_safe = true;
-    for i in 0..plans.len() {
-        let cur = &plans[i];
-        let next_read_start = if i + 1 < plans.len() {
-            plans[i + 1].old_off
-        } else {
-            current_pcount
-        };
-        // A blob moving forward could also overwrite itself, because
-        // `stream_copy_in_file` copies it front to back in chunks.
-        if cur.new_off > cur.old_off
-            || cur.new_off + cur.length > next_read_start
-        {
-            fast_path_safe = false;
-            break;
-        }
-    }
-
-    const CHUNK: u64 = 1 << 20;
-    let mut buf = vec![0u8; CHUNK as usize];
-
-    let current_data_bytes = main_bytes + current_pcount;
-    let new_data_bytes = main_bytes + new_pcount;
-    let current_padded = round_up_to_block(current_data_bytes);
-    let new_padded = round_up_to_block(new_data_bytes);
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
-
-    // Track the "effective current HDU end" used by the shrink
-    // step below.  In the fast path the file extent is unchanged
-    // (current_hdu_end).  In the slow path we grow to accommodate
-    // staging — the post-grow extent (block-rounded over the
-    // stage area) becomes the new "current end" that the shrink
-    // logic operates against.
-    let effective_current_hdu_end = if fast_path_safe {
-        current_hdu_end
-    } else {
-        data_offset
-            + round_up_to_block(main_bytes + current_pcount + new_pcount)
-    };
-
-    if fast_path_safe {
-        // In-place streaming.  Reading in old-offset order means
-        // every subsequent read is past any prior write, so no
-        // clobbering.
-        for plan in &plans {
-            if plan.new_off == plan.old_off {
-                continue;
-            }
-            stream_copy_in_file(
-                &super_.file,
-                heap_start + plan.old_off,
-                heap_start + plan.new_off,
-                plan.length,
-                &mut buf,
-                CHUNK,
-                &super_.tainted,
-                "repack: in-place move",
-            )?;
-        }
-    } else {
-        // Slow path — stage live cells past the current heap end
-        // (writes never clobber any read), then back-copy from
-        // staging to the final in-heap positions.  Use
-        // `grow_file_to_at_least` so a non-last HDU's trailing
-        // HDUs get shifted forward to make room for the staging
-        // area — bare `set_len` would silently overwrite the next
-        // HDU's bytes.
-        crate::common::grow_file_to_at_least(
-            &super_.file, &super_.layout, data_offset,
-            main_bytes + current_pcount + new_pcount,
-            &super_.tainted,
-        )?;
-        let staging_start = heap_start + current_pcount;
-        for plan in &plans {
-            stream_copy_in_file(
-                &super_.file,
-                heap_start + plan.old_off,
-                staging_start + plan.new_off,
-                plan.length,
-                &mut buf,
-                CHUNK,
-                &super_.tainted,
-                "repack: copy to staging",
-            )?;
-        }
-        for plan in &plans {
-            stream_copy_in_file(
-                &super_.file,
-                staging_start + plan.new_off,
-                heap_start + plan.new_off,
-                plan.length,
-                &mut buf,
-                CHUNK,
-                &super_.tainted,
-                "repack: back-copy from staging",
-            )?;
-        }
-    }
-
-    // Write the updated descriptor table back.  Live cells are
-    // already at their new positions in the heap; only the
-    // descriptors changed.
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(data_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        if let Err(e) = f.write_all(&main_buf) {
-            super_.tainted.store(true, Ordering::Release);
-            return Err(PyIOError::new_err(format!(
-                "repack: write main failed: {}; close + reopen", e)));
-        }
-        if let Err(e) = f.flush() {
-            super_.tainted.store(true, Ordering::Release);
-            return Err(PyIOError::new_err(format!(
-                "repack: flush failed: {}; close + reopen", e)));
-        }
-    }
-
-    // Shrink the file extent.  For non-last HDUs, shift the tail
-    // backward to fill the gap and bump every later HDU's offset down;
-    // for the last HDU, a plain set_len reclaims the trailing block(s).
-    // `effective_current_hdu_end` accounts for the slow-path file
-    // grow (post-stage); in the fast path it equals
-    // `current_hdu_end` (no change).
-    if new_hdu_end < effective_current_hdu_end {
-        let delta = effective_current_hdu_end - new_hdu_end;
-        let file_len = {
-            let g = lock_file(&super_.file)?;
-            let f = g.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > effective_current_hdu_end {
-            shift_file_tail_backward_and_update_offsets(
-                &super_.file, &super_.layout,
-                effective_current_hdu_end, delta, &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end).map_err(|e| {
-                super_.tainted.store(true, Ordering::Release);
-                PyIOError::new_err(format!(
-                    "repack: set_len failed: {}; close + reopen", e))
-            })?;
-        }
-    }
-
-    write_data_fill(
-        &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
-    )?;
-
-    // PCOUNT update — disk-write-before-commit ordering.
-    let cards_guard = super_.cards_write_lock()?;
-    let mut new_cards = cards_guard.clone_cards();
     set_pcount_in_cards(&mut new_cards, new_pcount);
     rewrite_header_to_disk(
         &super_.file, &super_.offsets, &super_.layout,

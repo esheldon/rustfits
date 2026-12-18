@@ -53,6 +53,7 @@ docs/_build/
 /tools/cfitsio-repro/pa_vla_funpack_crash
 /tools/cfitsio-repro/gzip2_complex_funpack
 /tools/cfitsio-repro/setitem_sweep_corruption
+/tools/cfitsio-repro/zdither0_default_seed
 /tools/cfitsio-repro/*.fits
 /tools/cfitsio-repro/*.fits.fz
 /tools/cfitsio-repro/core

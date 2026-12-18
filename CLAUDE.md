@@ -46,9 +46,9 @@ submodule exports and why) is in `docs/internal/module-map.md`.
 - `src/lib.rs` — `#[pymodule]` init + `mod` declarations.  Nothing else.
 - `src/common.rs` — file primitives: `enum Storage` (`Disk` / `Mem` /
   `HttpRange`), `FileHandle`, `TaintFlag`, `HduOffsets`, `FileLayout`,
-  `lock_file`, `check_not_tainted`, the tail-shift primitives
-  (`shift_file_tail_and_update_offsets` + the `_backward_` mirror),
-  `zero_fill_range`, `stream_copy_in_file`, `grow_file_to_at_least`,
+  `lock_file`, `check_not_tainted`, `resize_data_section` /
+  `grow_data_section` and the tail-shift primitives under them,
+  `write_data_fill`, `stream_copy_in_file`, `grow_file_to_at_least`,
   `RawBuffer` (buffer-protocol wrapper), `NoopExtendContext`.
 - `src/cache.rs` — `BytesBoundLruCache<K>` (tile caches, remote block
   cache).
@@ -67,7 +67,9 @@ submodule exports and why) is in `docs/internal/module-map.md`.
   `quantize`), `tile_io`, `compression_config` (the `compress=` /
   `quantize=` config pyclasses).
 - `src/hdu_table/` — `TableHDU` (BINTABLE): `columns`, `read`, `iter`,
-  `write_setup`, `write_fixed`, `write_vla`, `setitem`, `edit`, `hdu`.
+  `write_setup`, `write_fixed`, `write_vla`, `setitem`, `edit`,
+  `repack` (also the heap-compaction code the compressed HDUs share),
+  `hdu`.
 - `src/hdu_table_compressed/` — `CompressedTableHDU` (ZTABLE; subclasses
   `TableHDU`): `hdu`, `meta`, `read`, `subset`, `write_setup`, `write`,
   `append`, `extending`, `repack`, `setitem`, `checksum`.
@@ -185,12 +187,15 @@ Full detail in `docs/internal/file-layout.md`.
   `header_block_count` can exceed what `cards` needs: never work out a
   header's size or offset from its cards, and write headers only through
   `rewrite_header_to_disk`.
-- **Data grow** (image `extend`, table `append`): shift at
-  `data_offset + current_padded`, `zero_fill_range` the gap; a last HDU
-  just `set_len`s.  Self's offsets don't change.  VLA append also
-  relocates the existing heap.
+- **Data resize.**  Every change to the size of a data section goes
+  through `resize_data_section` (common.rs), which moves the later HDUs
+  or extends / truncates the file; don't call the shift primitives or
+  `set_len` for this.  Writes, appends and assignments use
+  `grow_data_section`, which never shrinks.  Self's offsets don't
+  change.  VLA append also relocates the existing heap.
 - **Never bare-`set_len` past a non-last HDU** — it overwrites the next
-  HDU.  Use `grow_file_to_at_least`.
+  HDU.  To get working space of unknown final size, use
+  `grow_file_to_at_least`.
 - **Validate-then-mutate.**  Fully validate input (dtype, shape, VLA
   cells) before touching file or header bytes.
 - **Streaming I/O in 1 MiB chunks.**  Image / table reads and writes,
@@ -199,10 +204,12 @@ Full detail in `docs/internal/file-layout.md`.
   flat).  New code should not read a whole heap or table into RAM.
   (Known exception: VLA write / append still build the heap buffer in
   RAM.)
-- **Repack** (BINTABLE-VLA / ZIMAGE / ZTABLE) shares one algorithm:
-  descriptor walk → `MovePlan`s sorted by `old_off` → in-place fast path
-  or staging slow path → rewrite descriptors → shrink.  `repack`,
-  `insert_column`, `delete_column` reject non-default `THEAP`.
+- **Repack** (BINTABLE-VLA / ZIMAGE / ZTABLE): each HDU type walks its
+  own descriptors and hands a list of `HeapMove`s to `compact_heap`
+  (`hdu_table/repack.rs`), which moves the cells in place or through
+  space after the heap, rewrites the descriptors and shrinks.  ZTABLE
+  with VLA columns shares only the last steps (`finish_heap_repack`).
+  `repack`, `insert_column`, `delete_column` reject non-default `THEAP`.
 - **Heap model.**  `__setitem__` on VLA / compressed data appends new
   cells and orphans the old ones; PCOUNT grows until `repack()`.  A
   second full `write()` reuses the heap from the start but never reduces

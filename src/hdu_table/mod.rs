@@ -12,6 +12,7 @@ mod edit;
 mod hdu;
 mod iter;
 mod read;
+mod repack;
 mod setitem;
 mod write_fixed;
 mod write_setup;
@@ -33,6 +34,10 @@ pub(crate) use read::{
     build_numpy_dtype, build_var_cell_value, convert_column_cell,
     field_dtype_and_shape, numpy_field_layout, read_descriptor,
     read_rows_maybe_scalar, resolve_columns, resolve_rows,
+};
+pub(crate) use repack::{
+    compact_heap, finish_heap_repack, read_main_table,
+    require_default_theap, HeapMove,
 };
 pub(crate) use write_fixed::{
     apply_transform_cell, pcount_after_write, set_pcount_in_cards,

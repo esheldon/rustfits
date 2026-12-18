@@ -10,11 +10,10 @@ use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
 use crate::common::{
-    lock_file, parse_keyword, shift_file_tail_and_update_offsets,
-    zero_fill_range, FileHandle, RawBuffer, TaintFlag,
+    grow_data_section, lock_file, parse_keyword, FileHandle,
+    RawBuffer, TaintFlag,
 };
 use crate::hdu::HDU;
-use crate::hdu_image::round_up_to_block;
 use crate::header::rewrite_header_to_disk;
 
 use super::columns::{bytes_per_element, Column};
@@ -557,34 +556,12 @@ fn setitem_cell_vla(
     let new_pcount = current_pcount + n_bytes as u64;
     let nrows_u64 = nrows as u64;
     let main_bytes = nrows_u64 * row_width as u64;
-    let current_padded = round_up_to_block(main_bytes + current_pcount);
-    let new_padded = round_up_to_block(main_bytes + new_pcount);
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
 
-    if new_hdu_end > current_hdu_end {
-        let delta = new_hdu_end - current_hdu_end;
-        let file_len = {
-            let g = lock_file(&super_.file)?;
-            let f = g.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted)?;
-            zero_fill_range(
-                &super_.file, current_hdu_end, delta, &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        &super_.file, &super_.layout, data_offset,
+        main_bytes + current_pcount, main_bytes + new_pcount,
+        &super_.tainted,
+    )?;
 
     // Build heap bytes + descriptor bytes.
     let mut heap_bytes = vec![0u8; n_bytes];
@@ -934,34 +911,12 @@ fn setitem_rows_vla_aware_inner(
     let main_bytes = nrows_total * row_width as u64;
     let current_data_bytes = main_bytes + current_pcount;
     let new_data_bytes = main_bytes + new_pcount;
-    let current_padded = round_up_to_block(current_data_bytes);
-    let new_padded = round_up_to_block(new_data_bytes);
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
 
-    if new_hdu_end > current_hdu_end {
-        let delta = new_hdu_end - current_hdu_end;
-        let file_len = {
-            let g = lock_file(&super_.file)?;
-            let f = g.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted)?;
-            zero_fill_range(
-                &super_.file, current_hdu_end, delta, &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        &super_.file, &super_.layout, data_offset,
+        current_data_bytes, new_data_bytes,
+        &super_.tainted,
+    )?;
 
     // New heap bytes start right after the existing heap end.
     let heap_start_offset_in_file =
@@ -1215,35 +1170,13 @@ pub(crate) fn setitem_single_column_vla(
     let main_bytes = nrows_u64 * row_width as u64;
     let current_data_bytes = main_bytes + current_pcount;
     let new_data_bytes = main_bytes + new_pcount;
-    let current_padded = round_up_to_block(current_data_bytes);
-    let new_padded = round_up_to_block(new_data_bytes);
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
 
     // Grow file if heap end pushes past the padded extent.
-    if new_hdu_end > current_hdu_end {
-        let delta = new_hdu_end - current_hdu_end;
-        let file_len = {
-            let g = lock_file(&super_.file)?;
-            let f = g.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted)?;
-            zero_fill_range(
-                &super_.file, current_hdu_end, delta, &super_.tainted)?;
-        } else {
-            let mut g = lock_file(&super_.file)?;
-            let f = g.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        &super_.file, &super_.layout, data_offset,
+        current_data_bytes, new_data_bytes,
+        &super_.tainted,
+    )?;
 
     // Build the heap-bytes buffer + per-row descriptor bytes.  X
     // (bit-packed) cells contribute ceil(nelements/8) bytes;

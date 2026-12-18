@@ -7,7 +7,7 @@ or the fitsio Python wrapper** — pure libcfitsio plus the
 
 See [`docs/internal/upstream-bugs.md`](../../docs/internal/upstream-bugs.md)
 for the full inventory of upstream bugs rustfits has found; this
-directory holds the three with clean pure-C reproducers.
+directory holds the ones with clean pure-C reproducers.
 
 ## Building / running
 
@@ -16,18 +16,19 @@ conda env that provides cfitsio it works out of the box
 (`$CONDA_PREFIX` supplies the include/lib paths):
 
 ```bash
-bash run.sh          # all three reproducers
+bash run.sh          # all reproducers
 bash run.sh pa       # just #3 (PA-VLA funpack crash)
 bash run.sh cplx     # just #5 (GZIP_2 complex)
 bash run.sh plio     # just #1 (PLIO_1 small-image write overflow)
+bash run.sh zdither  # just #17 (4.8.0: default dither seed)
 ```
 
 Override the cfitsio location with `CFITSIO_PREFIX=/path bash run.sh`.
 
 Confirmed against cfitsio 4.6.0 (fpack/funpack 1.7.0) on Linux
-x86_64.
+x86_64; `zdither` needs 4.8.0.
 
-Two of the three (`pa`, `cplx`) crash inside `funpack`; the third
+Two of the first three (`pa`, `cplx`) crash inside `funpack`; the third
 (`plio`) overflows a buffer inside **libcfitsio at write time**, so
 it has no `fpack`/`funpack` step — the program is the reproducer.  On
 glibc/Linux that few-byte overrun is usually tolerated (a plain run
@@ -475,6 +476,159 @@ Error: unexpected attempt to use GZIP_2 to compress a column
 use GZIP_2 for complex columns (falling back to GZIP_1, which
 round-trips).
 **Actual:** cfitsio writes a file it cannot read back.
+
+---
+
+## #17 — cfitsio 4.8.0 can't write compressed float images with the default dither seed
+
+**filed:** cfitsio [#206](https://github.com/heasarc/cfitsio/issues/206)
+· **rustfits doc:** `docs/internal/upstream-bugs.md`
+entry 17 · **file:** `zdither0_default_seed.c`
+
+cfitsio 4.8.0 (released 2026-12-16) added a range check on `ZDITHER0`
+where a compressed image's header is read: the value must be in 1 to
+10000.  When cfitsio creates a compressed float image it first writes
+`ZDITHER0` with the requested seed as a placeholder, 0 (the default:
+pick from the clock) or -1 (pick from a checksum of the first tile),
+and replaces it when the first tile is compressed.  The header is read
+again in between, so the new check rejects cfitsio's own placeholder.
+Every write of a quantized float image fails unless an explicit seed in
+1 to 10000 is set, and `fpack` fails on every float image.  Reading
+existing files is not affected.  4.7.0 is fine.
+
+Observed with `bash run.sh zdither` (cfitsio 4.8.0 from conda-forge):
+
+```
+--- library (EXPECTED with 4.8.0: status 414 for seeds 0 and -1) ---
+CFITSIO version 4.080
+uncompressed float image (float.fits)        status = 0
+compressed float image, dither seed 0        status = 414
+
+FITSIO status = 414: error uncompressing image
+invalid ZDITHER0 value in file
+compressed float image, dither seed -1       status = 414
+...
+compressed float image, dither seed 1        status = 0
+--- fpack float.fits (EXPECTED with 4.8.0: status 414) ---
+
+FITSIO status = 414: error uncompressing image
+invalid ZDITHER0 value in file
+Error processing file: float.fits
+  in HDU number 1
+Input file is unchanged.
+fpack exit code: 158   (158 = 414 mod 256)
+```
+
+With 4.7.0 every line reports status 0 and `fpack` exits 0.
+
+### Draft cfitsio issue
+
+Everything from here to the end of this section is self-contained —
+copy it straight into a new cfitsio issue.
+
+**Title:** 4.8.0: writing a tile-compressed float image fails with
+"invalid ZDITHER0 value in file" unless a dither seed is set (breaks
+`fpack` on float images)
+
+**Summary:** With cfitsio 4.8.0, compressing a floating-point image
+fails with status 414 (`DATA_DECOMPRESSION_ERR`, "invalid ZDITHER0 value
+in file") whenever the dither seed is left at its default (0, seed from
+the clock) or set to -1 (seed from the first tile's checksum). This
+makes `fpack` fail on every `BITPIX = -32` / `-64` image, with any of
+RICE, GZIP or HCOMPRESS, unless quantization is turned off (`-q 0` with
+`-g1` / `-g2`). Integer images are unaffected. 4.7.0 works.
+
+**Environment:** cfitsio 4.8.0 (conda-forge `cfitsio-4.8.0-h1dfc231_0`),
+fpack 1.7.0, Linux x86_64. The `fpack` failure also shows on macOS
+(arm64 and x86_64), Linux aarch64 and Windows with the conda-forge
+4.8.0 builds.
+
+**Reproduce.** This program writes `float.fits`, an ordinary
+uncompressed 2x2 float image, and then writes the same image
+tile-compressed through the library:
+
+```c
+/* zdither0.c — build: cc zdither0.c -o zdither0 -lcfitsio */
+#include <stdio.h>
+#include "fitsio.h"
+
+int main(void) {
+    float pix[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    long naxes[2] = {2, 2};
+    fitsfile *f = NULL;
+    int status = 0;
+
+    /* An uncompressed float image, as input for fpack. */
+    fits_create_file(&f, "!float.fits", &status);
+    fits_create_img(f, FLOAT_IMG, 2, naxes, &status);
+    fits_write_img(f, TFLOAT, 1, 4, pix, &status);
+    fits_close_file(f, &status);
+    printf("uncompressed: status = %d\n", status);
+
+    /* The same image, tile-compressed, default dither seed. */
+    status = 0;
+    fits_create_file(&f, "!compressed.fits", &status);
+    fits_set_compression_type(f, RICE_1, &status);
+    fits_create_img(f, FLOAT_IMG, 2, naxes, &status);
+    fits_write_img(f, TFLOAT, 1, 4, pix, &status);
+    printf("compressed:   status = %d\n", status);
+    fits_report_error(stdout, status);
+    return 0;
+}
+```
+
+```console
+$ cc zdither0.c -o zdither0 -lcfitsio && ./zdither0
+uncompressed: status = 0
+compressed:   status = 414
+
+FITSIO status = 414: error uncompressing image
+invalid ZDITHER0 value in file
+
+$ fpack float.fits
+
+FITSIO status = 414: error uncompressing image
+invalid ZDITHER0 value in file
+Error processing file: float.fits
+  in HDU number 1
+Input file is unchanged.
+$ echo $?
+158
+```
+
+With 4.7.0 both statuses are 0 and `fpack` writes `float.fits.fz`.
+Adding `fits_set_dither_seed(f, 1, &status);` before `fits_create_img`
+makes the library case succeed in 4.8.0; `fits_set_dither_seed(f, -1,
+&status);` fails like the default.
+
+**Cause.** 4.8.0 added this check to
+`imcomp_get_compressed_image_par` (`imcompress.c`, around line 5390):
+
+```c
+    if (ffgky(infptr, TINT, "ZDITHER0", &doffset, NULL, &tstatus) > 0)
+    {
+        (infptr->Fptr)->dither_seed = 1;
+    } else {
+        if (doffset < 1 || doffset > N_RANDOM)
+        {
+           ffpmsg("invalid ZDITHER0 value in file");
+           return (*status = DATA_DECOMPRESSION_ERR);
+        }
+        (infptr->Fptr)->dither_seed = doffset;
+    }
+```
+
+But `imcomp_init_table` writes `ZDITHER0` with `request_dither_seed`
+as a placeholder ("also write the associated ZDITHER0 keyword with a
+default value which may get updated later"), which is 0 or negative
+unless the caller chose a seed. The real value is only written by
+`fits_update_key` in `imcomp_compress_tile`, when the first tile is
+quantized. The header is re-read between those two points, so the check
+sees the placeholder.
+
+**Possible fix.** Let the placeholder values through at this point (0
+and negative values while the image is being written), or apply the
+range check where the seed is used to un-dither pixels on read.
 
 ---
 

@@ -1,66 +1,42 @@
-// Compressed-table heap repack (fixed + VLA dual-descriptor) plus the
-// chunked in-file copy primitive.
+// Compressed-table heap repack, for fixed and variable-length columns.
 
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::Ordering;
 
 use crate::common::{
-    lock_file, parse_keyword, stream_copy_in_file, write_data_fill,
+    grow_file_to_at_least, lock_file, parse_keyword, stream_copy_in_file,
 };
 use crate::hdu::HDU;
 use crate::hdu_table::{
-    parse_columns,
-    read_descriptor, write_descriptor, Column,
+    compact_heap, finish_heap_repack, parse_columns, read_descriptor,
+    read_main_table, require_default_theap, write_descriptor, Column,
+    HeapMove,
 };
-
-use crate::common::grow_file_to_at_least;
+use crate::zimage::gzip::encode_gzip1;
 
 use super::hdu::{ColumnTileCache, synthesize_uncompressed_cards};
 use super::read::{gzip_decompress_bytes};
 
-// ---------------------------------------------------------------------------
-// Phase 6c-1 — repack() on compressed tables (streaming)
-// ---------------------------------------------------------------------------
+// Repack the heap of a compressed table: keep only the blobs that
+// descriptors point at, in (tile, column) order, and drop what append
+// and `__setitem__` left behind.
 //
-// Walk descriptors in scan order ((tile, col) lex), compute each
-// live blob's compact-heap position (= cumulative size of live
-// blobs), then move bytes from old → new position with chunked
-// I/O.  Two move strategies:
+// With only fixed-width columns, each (tile, column) descriptor points
+// at one blob.  This function walks the descriptors; moving the blobs
+// and shrinking the file is shared with the other repacks
+// (`compact_heap` in `src/hdu_table/repack.rs`).  Variable-length
+// columns have a second level of descriptors inside the blobs and take
+// `repack_compressed_table_heap_vla` below.
 //
-//   Fast path (in-place streaming): blobs read in old-offset
-//   order, written to their new positions in place.  Requires
-//   `new_offset[i] + length[i] <= old_offset[i+1]` for every
-//   adjacent pair (so writes never clobber unread blobs).  This
-//   holds for the post-merge orphan pattern that Phase 6b's
-//   append produces (orphans contiguous before live tail).
-//   Cost: ≤ `sum_of_live_blobs_that_move` bytes of I/O —
-//   typically just the rewritten last tile (~10 MB).
-//
-//   Slow path (staging): blobs first copied to a "staging" area
-//   appended to the file end (read source → write past current
-//   heap end), then staged bytes copied back to their new
-//   in-heap positions, then file shrunk.  Always safe for
-//   arbitrary orphan patterns (writes go to fresh space; the
-//   back-copy is front-to-back since dst < src by `new_pcount`).
-//   Cost: ~`2 × new_pcount` bytes of I/O.  Used as a fallback
-//   when the fast path's safety check fails — important for
-//   future mutators (`__setitem__`) that create arbitrary
-//   orphans.
-//
-// Memory bound: ~1 MiB chunk + the descriptor table (`n_tiles *
-// ncols * 16` bytes; a few KB to a few MB) + the move-plan
-// vector (~32 bytes per live blob).  No heap-in-RAM allocation.
+// Memory: the descriptor table (16 bytes per tile and column), about
+// 24 bytes per live blob, and one 1 MiB copy buffer.  The heap is
+// never read into RAM as a whole.
 pub(crate) fn repack_compressed_table_heap(
     super_: &HDU,
     cache: &ColumnTileCache,
 ) -> PyResult<()> {
-    use crate::common::shift_file_tail_backward_and_update_offsets;
-    use crate::hdu_image::round_up_to_block;
-    use crate::header::rewrite_header_to_disk;
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
-
     crate::common::check_not_tainted(&super_.tainted)?;
 
     let cards = super_.header_snapshot()?;
@@ -77,6 +53,8 @@ pub(crate) fn repack_compressed_table_heap(
         return Ok(());
     }
     let data_offset = super_.offsets.data_offset();
+    let main_bytes = (n_tiles as u64) * (descriptor_row_width as u64);
+    require_default_theap(&cards, main_bytes)?;
 
     // VLA columns add an indirection layer: dual-descriptor
     // blobs (themselves heap-stored) hold compressed-Q
@@ -93,36 +71,11 @@ pub(crate) fn repack_compressed_table_heap(
     }
 
     let ncols = columns.len();
-    let heap_start = data_offset
-        + (n_tiles as u64) * (descriptor_row_width as u64);
+    let mut desc_table = read_main_table(super_, data_offset, main_bytes)?;
 
-    // Read just the descriptor table (small; bounded by n_tiles *
-    // ncols * 16 bytes).
-    let desc_table_size = n_tiles * descriptor_row_width;
-    let mut desc_table = vec![0u8; desc_table_size];
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(data_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.read_exact(&mut desc_table).map_err(|e| {
-            PyIOError::new_err(format!(
-                "repack: read descriptor table: {}", e))
-        })?;
-    }
-
-    // Build per-blob move plan in scan order: cumulative sum of
-    // lengths gives each live blob its new offset.  Skip empty
-    // cells (descriptor stays (0, 0)).
-    struct MovePlan {
-        old_offset: u64,
-        length: u64,
-        new_offset: u64,
-        tile_idx: usize,
-        col_idx: usize,
-    }
-    let mut plans: Vec<MovePlan> = Vec::new();
+    // Walk tiles × columns: give each live blob its new offset and
+    // point its descriptor there.  Empty descriptors stay as they are.
+    let mut moves: Vec<HeapMove> = Vec::new();
     let mut cursor: u64 = 0;
     for tile_idx in 0..n_tiles {
         for col_idx in 0..ncols {
@@ -154,209 +107,17 @@ pub(crate) fn repack_compressed_table_heap(
                     tile_idx, col_idx,
                     old_offset.wrapping_add(length), current_pcount)));
             }
-            plans.push(MovePlan {
-                old_offset, length, new_offset: cursor,
-                tile_idx, col_idx,
+            desc_table[desc_off + 8..desc_off + 16]
+                .copy_from_slice(&(cursor as i64).to_be_bytes());
+            moves.push(HeapMove {
+                old_off: old_offset, length, new_off: cursor,
             });
             cursor += length;
         }
     }
-    let new_pcount = cursor;
-    if new_pcount == current_pcount {
-        return Ok(());  // Already compact.
-    }
-
-    // Sort by old_offset so the in-place fast path reads sequentially.
-    plans.sort_by_key(|p| p.old_offset);
-
-    // Decide fast vs slow path.  Fast path needs: for every
-    // adjacent (i, i+1) pair in old-offset order, the i-th
-    // blob's write region must end at or before the (i+1)-th
-    // blob's read region (otherwise the write clobbers an
-    // unread blob).  Holds for the post-merge orphan pattern.
-    let mut fast_path_safe = true;
-    for i in 0..plans.len() {
-        let cur = &plans[i];
-        let next_read_start = if i + 1 < plans.len() {
-            plans[i + 1].old_offset
-        } else {
-            current_pcount
-        };
-        // A blob moving forward could also overwrite itself, because
-        // `stream_copy_in_file` copies it front to back in chunks.
-        if cur.new_offset > cur.old_offset
-            || cur.new_offset + cur.length > next_read_start
-        {
-            fast_path_safe = false;
-            break;
-        }
-    }
-
-    const CHUNK: u64 = 1 << 20;
-    let mut buf = vec![0u8; CHUNK as usize];
-
-    if fast_path_safe {
-        // In-place streaming.  Reading in old-offset order means
-        // every subsequent read is past any prior write, so no
-        // clobbering.
-        for plan in &plans {
-            if plan.new_offset == plan.old_offset {
-                continue;
-            }
-            stream_copy_in_file(
-                &super_.file, heap_start + plan.old_offset,
-                heap_start + plan.new_offset, plan.length,
-                &mut buf, CHUNK, &super_.tainted,
-                "repack: in-place move",
-            )?;
-        }
-    } else {
-        // Slow path — copy blobs to a staging area appended past
-        // the current heap, then back-copy staging → final heap
-        // positions.  Always safe regardless of orphan pattern.
-        //
-        // Step 1: grow data section so the staging area sits at
-        // [heap_start + current_pcount, heap_start + current_pcount + new_pcount).
-        // grow_file_to_at_least rounds to block-aligned, so the
-        // actual staging area may extend a few hundred bytes
-        // beyond — that's fine since we only read/write the
-        // first new_pcount bytes.
-        let staged_data_bytes = (n_tiles as u64
-            * descriptor_row_width as u64)
-            + current_pcount + new_pcount;
-        grow_file_to_at_least(
-            &super_.file, &super_.layout, data_offset,
-            staged_data_bytes, &super_.tainted,
-        )?;
-        let staging_start = heap_start + current_pcount;
-
-        // Step 2: copy each blob from its old position to its
-        // staging position.  Staging is past the live heap, so
-        // these writes never clobber any read.
-        for plan in &plans {
-            stream_copy_in_file(
-                &super_.file, heap_start + plan.old_offset,
-                staging_start + plan.new_offset, plan.length,
-                &mut buf, CHUNK, &super_.tainted,
-                "repack: copy to staging",
-            )?;
-        }
-
-        // Step 3: copy staging back to the heap's final positions.
-        // For each blob: dst = heap_start + new_offset, src =
-        // staging_start + new_offset.  dst < src by current_pcount
-        // (= the gap between heap and staging), so a front-to-back
-        // chunked copy never clobbers an unread source byte.
-        for plan in &plans {
-            stream_copy_in_file(
-                &super_.file, staging_start + plan.new_offset,
-                heap_start + plan.new_offset, plan.length,
-                &mut buf, CHUNK, &super_.tainted,
-                "repack: copy from staging",
-            )?;
-        }
-        // (Staging contents now stale; the file-shrink below
-        // reclaims those bytes.)
-    }
-
-    // Rewrite descriptor entries with the new offsets.
-    for plan in &plans {
-        let desc_off = plan.tile_idx * descriptor_row_width
-            + plan.col_idx * 16;
-        desc_table[desc_off..desc_off + 8]
-            .copy_from_slice(&(plan.length as i64).to_be_bytes());
-        desc_table[desc_off + 8..desc_off + 16]
-            .copy_from_slice(&(plan.new_offset as i64).to_be_bytes());
-    }
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(data_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        if let Err(e) = f.write_all(&desc_table) {
-            super_.tainted.store(true, Ordering::Release);
-            return Err(PyIOError::new_err(format!(
-                "repack: descriptor table rewrite: {}; close + reopen", e)));
-        }
-        if let Err(e) = f.flush() {
-            super_.tainted.store(true, Ordering::Release);
-            return Err(PyIOError::new_err(format!(
-                "repack: flush: {}; close + reopen", e)));
-        }
-    }
-
-    // Shrink file.  For the fast path, current_padded → new_padded.
-    // For the slow path, the staging temporarily grew the file by
-    // up to new_pcount; the shrink reclaims both the orphans AND
-    // the staging.  Same computation either way: new HDU end is
-    // at `data_offset + round_up_to_block(desc_bytes + new_pcount)`.
-    let new_data_bytes = (n_tiles as u64
-        * descriptor_row_width as u64) + new_pcount;
-    let new_padded = round_up_to_block(new_data_bytes);
-    let new_hdu_end = data_offset + new_padded;
-    let file_len = {
-        let g = lock_file(&super_.file)?;
-        let f = g.as_ref()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.len().map_err(|e| PyIOError::new_err(e.to_string()))?
-    };
-    if new_hdu_end < file_len {
-        // Identify the next HDU on disk (if any) to decide
-        // last-HDU (set_len) vs non-last (shift_file_tail_backward).
-        let next_hdu_off: Option<u64> = {
-            let guard = super_.layout.hdus.lock()
-                .map_err(|_| PyIOError::new_err("layout lock poisoned"))?;
-            guard.iter()
-                .map(|o| o.header_offset())
-                .filter(|&h| h > data_offset)
-                .min()
-        };
-        match next_hdu_off {
-            None => {
-                // Last HDU — just trim the file.
-                let mut g = lock_file(&super_.file)?;
-                let f = g.as_mut()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.set_len(new_hdu_end).map_err(|e| {
-                    super_.tainted.store(true, Ordering::Release);
-                    PyIOError::new_err(format!(
-                        "repack: set_len({}) failed: {}; close + reopen",
-                        new_hdu_end, e))
-                })?;
-            }
-            Some(next_off) => {
-                // Non-last HDU.  After grow_file_to_at_least's
-                // staging extension (slow path) or the post-merge
-                // append's grow (fast path), the next HDU sits at
-                // `next_off`.  Slide it (and everything after)
-                // backward by `next_off - new_hdu_end` so the
-                // current HDU's data section ends precisely at
-                // `new_hdu_end` (block-aligned) and HDU N+1's
-                // header lands at `new_hdu_end` itself.
-                let delta = next_off - new_hdu_end;
-                if delta > 0 {
-                    shift_file_tail_backward_and_update_offsets(
-                        &super_.file, &super_.layout,
-                        next_off, delta, &super_.tainted)?;
-                }
-            }
-        }
-    }
-
-    write_data_fill(
-        &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
+    compact_heap(
+        super_, data_offset, &desc_table, current_pcount, cursor, moves,
     )?;
-
-    // Update PCOUNT — disk-write-before-commit pattern.
-    let cards_guard = super_.cards_write_lock()?;
-    let mut new_cards = cards.clone();
-    crate::hdu_table::set_pcount_in_cards(&mut new_cards, new_pcount);
-    rewrite_header_to_disk(
-        &super_.file, &super_.offsets, &super_.layout,
-        &new_cards, &super_.tainted,
-    )?;
-    cards_guard.commit(new_cards);
     cache.clear();
     Ok(())
 }
@@ -403,35 +164,16 @@ fn repack_compressed_table_heap_vla(
     current_pcount: u64,
     data_offset: u64,
 ) -> PyResult<()> {
-    use crate::common::shift_file_tail_backward_and_update_offsets;
-    use crate::hdu_image::round_up_to_block;
-    use crate::header::rewrite_header_to_disk;
-    use crate::zimage::gzip::encode_gzip1;
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
-
     let ncols = columns.len();
-    let heap_start = data_offset
-        + (n_tiles as u64) * (descriptor_row_width as u64);
+    let desc_bytes_u64 = (n_tiles * descriptor_row_width) as u64;
+    let heap_start = data_offset + desc_bytes_u64;
     let ztilelen = parse_keyword(cards, "ZTILELEN")
         .unwrap_or(0).max(0) as usize;
     let total_nrows = parse_keyword(cards, "ZNAXIS2")
         .unwrap_or(0).max(0) as usize;
 
-    // Read descriptor table — small (n_tiles × ncols × 16 bytes).
-    let desc_table_size = n_tiles * descriptor_row_width;
-    let mut desc_table = vec![0u8; desc_table_size];
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(data_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.read_exact(&mut desc_table).map_err(|e| {
-            PyIOError::new_err(format!(
-                "repack-vla: read descriptor table: {}", e))
-        })?;
-    }
+    let mut desc_table =
+        read_main_table(super_, data_offset, desc_bytes_u64)?;
 
     // Move plan: for each (tile, col), the new (offset, length)
     // of its main-table descriptor pointing into the compacted
@@ -453,7 +195,6 @@ fn repack_compressed_table_heap_vla(
     // under-shifts the trailing HDU by `desc_bytes` (= 64 bytes for
     // a typical multi-col 1QB descriptor row), enough for staging
     // writes to clobber the start of HDU N+1's header.
-    let desc_bytes_u64 = (n_tiles * descriptor_row_width) as u64;
 
     for tile_idx in 0..n_tiles {
         for (col_idx, col) in columns.iter().enumerate() {
@@ -640,82 +381,14 @@ fn repack_compressed_table_heap_vla(
         desc_table[desc_off + 8..desc_off + 16]
             .copy_from_slice(&(*new_off as i64).to_be_bytes());
     }
-    {
-        let mut g = lock_file(&super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(data_offset))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        if let Err(e) = f.write_all(&desc_table) {
-            super_.tainted.store(true, Ordering::Release);
-            return Err(PyIOError::new_err(format!(
-                "repack-vla: descriptor table rewrite: {}; \
-                 close + reopen", e)));
-        }
-        if let Err(e) = f.flush() {
-            super_.tainted.store(true, Ordering::Release);
-            return Err(PyIOError::new_err(format!(
-                "repack-vla: flush: {}; close + reopen", e)));
-        }
-    }
 
-    // Shrink file (reclaims staging + orphans together).
-    let new_data_bytes = (n_tiles as u64
-        * descriptor_row_width as u64) + new_pcount;
-    let new_padded = round_up_to_block(new_data_bytes);
-    let new_hdu_end = data_offset + new_padded;
-    let file_len = {
-        let g = lock_file(&super_.file)?;
-        let f = g.as_ref()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.len().map_err(|e| PyIOError::new_err(e.to_string()))?
-    };
-    if new_hdu_end < file_len {
-        let next_hdu_off: Option<u64> = {
-            let guard = super_.layout.hdus.lock()
-                .map_err(|_| PyIOError::new_err("layout lock poisoned"))?;
-            guard.iter()
-                .map(|o| o.header_offset())
-                .filter(|&h| h > data_offset)
-                .min()
-        };
-        match next_hdu_off {
-            None => {
-                let mut g = lock_file(&super_.file)?;
-                let f = g.as_mut()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.set_len(new_hdu_end).map_err(|e| {
-                    super_.tainted.store(true, Ordering::Release);
-                    PyIOError::new_err(format!(
-                        "repack-vla: set_len({}) failed: {}; \
-                         close + reopen", new_hdu_end, e))
-                })?;
-            }
-            Some(next_off) => {
-                let delta = next_off - new_hdu_end;
-                if delta > 0 {
-                    shift_file_tail_backward_and_update_offsets(
-                        &super_.file, &super_.layout,
-                        next_off, delta, &super_.tainted)?;
-                }
-            }
-        }
-    }
-
-    write_data_fill(
-        &super_.file, data_offset, new_data_bytes, 0, &super_.tainted,
+    // The staging area grew the data section; this also takes it back.
+    // ZPCOUNT is the size of the original heap, which repack doesn't
+    // change.
+    finish_heap_repack(
+        super_, data_offset, &desc_table,
+        desc_bytes_u64 + current_pcount + new_pcount, new_pcount,
     )?;
-
-    // Update PCOUNT (ZPCOUNT stays unchanged — original-heap
-    // size is invariant under repack).
-    let cards_guard = super_.cards_write_lock()?;
-    let mut new_cards = cards.to_vec();
-    crate::hdu_table::set_pcount_in_cards(&mut new_cards, new_pcount);
-    rewrite_header_to_disk(
-        &super_.file, &super_.offsets, &super_.layout,
-        &new_cards, &super_.tainted,
-    )?;
-    cards_guard.commit(new_cards);
     cache.clear();
     Ok(())
 }

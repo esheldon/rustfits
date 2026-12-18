@@ -9,12 +9,10 @@ use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
 use crate::common::{
-    lock_file, parse_keyword, shift_file_tail_and_update_offsets,
-    zero_fill_range,
-    FileHandle, RawBuffer, TaintFlag,
+    grow_data_section, lock_file, parse_keyword, FileHandle,
+    RawBuffer, TaintFlag,
 };
 use crate::hdu::HDU;
-use crate::hdu_image::round_up_to_block;
 use crate::header::{card_int, rewrite_header_to_disk};
 
 use super::columns::Column;
@@ -755,36 +753,12 @@ pub(crate) fn append_fixed_only(
 
     let current_data_bytes = (current_nrows * row_width) as u64;
     let new_data_bytes = (new_nrows * row_width) as u64;
-    let current_padded = round_up_to_block(current_data_bytes);
-    let new_padded = round_up_to_block(new_data_bytes);
-    let current_hdu_end = data_offset + current_padded;
-    let new_hdu_end = data_offset + new_padded;
 
-    if new_hdu_end > current_hdu_end {
-        let delta = new_hdu_end - current_hdu_end;
-        let file_len = {
-            let guard = lock_file(&super_.file)?;
-            let file = guard.as_ref()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            file.len()
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        };
-        if file_len > current_hdu_end {
-            shift_file_tail_and_update_offsets(
-                &super_.file, &super_.layout,
-                current_hdu_end, delta, &super_.tainted,
-            )?;
-            zero_fill_range(
-                &super_.file, current_hdu_end, delta, &super_.tainted,
-            )?;
-        } else {
-            let mut guard = lock_file(&super_.file)?;
-            let file = guard.as_mut()
-                .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            file.set_len(new_hdu_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    grow_data_section(
+        &super_.file, &super_.layout, data_offset,
+        current_data_bytes, new_data_bytes,
+        &super_.tainted,
+    )?;
 
     // Disk-write-before-commit ordering with taint on mid-write
     // failure, same as the header- and image-grow paths.

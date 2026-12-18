@@ -31,9 +31,8 @@ use super::setitem::{
 use super::write_fixed::{
     append_fixed_only, determine_input_nrows, write_fixed_only,
 };
-use super::write_vla::{
-    any_var_column, append_vla_aware, repack_table_heap, write_vla_aware,
-};
+use super::repack::repack_table_heap;
+use super::write_vla::{any_var_column, append_vla_aware, write_vla_aware};
 
 // Version-stamped parsed-metadata cache (see `meta()`); the u64 is the
 // `cards_version` at parse time.

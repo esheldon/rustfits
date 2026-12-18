@@ -12,6 +12,9 @@
 #         bash run.sh plio     # PLIO_1 small-image write overflow (entry 1)
 #         bash run.sh sweep    # negative-result probe (entry 6): pure-C
 #                              # compressed-image patch sweep runs CLEAN
+#         bash run.sh zdither  # 4.8.0: compressed float images can't be
+#                              # written with the default dither seed
+#                              # (entry 17)
 #
 # The `plio` reproducer overflows a buffer INSIDE libcfitsio at write
 # time (no fpack/funpack step).  On glibc/Linux a plain run usually
@@ -102,11 +105,31 @@ run_sweep() {
     rm -rf "$t"
 }
 
+run_zdither() {
+    echo "==================================================================="
+    echo " entry 17  cfitsio 4.8.0: compressed float image, default dither seed"
+    echo "==================================================================="
+    compile zdither0_default_seed || return 1
+    local t
+    t="$(mktemp -d)"
+    (
+        cd "$t" || exit 1
+        echo "--- library (EXPECTED with 4.8.0: status 414 for seeds 0 and -1) ---"
+        "$DIR/zdither0_default_seed"
+        echo "--- fpack float.fits (EXPECTED with 4.8.0: status 414) ---"
+        fpack float.fits
+        echo "fpack exit code: $?   (158 = 414 mod 256)"
+    )
+    rm -rf "$t"
+}
+
 case "${1:-all}" in
     pa)    run_pa ;;
     cplx)  run_cplx ;;
     plio)  run_plio ;;
     sweep) run_sweep ;;
-    all)   run_pa; echo; run_cplx; echo; run_plio ;;
-    *)     echo "usage: bash run.sh [pa|cplx|plio|sweep|all]" >&2; exit 2 ;;
+    zdither) run_zdither ;;
+    all)   run_pa; echo; run_cplx; echo; run_plio; echo; run_zdither ;;
+    *)     echo "usage: bash run.sh [pa|cplx|plio|sweep|zdither|all]" >&2
+           exit 2 ;;
 esac
