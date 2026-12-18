@@ -250,29 +250,40 @@ Everything else is documented inline at the cited locations.
   doesn't support the mask either.
 - **Upstream status:** not filed.
 
-### 17. `fpack` 4.8.0 fails on every float image with dithering
+### 17. 4.8.0 can't write compressed float images with the default dither seed
 
-Found 2026-12-18, when conda-forge moved from cfitsio 4.7.0 to 4.8.0 and
-CI started failing.  `fpack` (reports itself as 1.7.0, CFITSIO 4.080)
-compresses the image and then fails while checking its own output:
+Found 2026-12-18, when conda-forge moved from cfitsio 4.7.0 to 4.8.0
+(released 2026-12-16) and CI started failing on two tests that run
+`fpack` on float images:
 
     $ fpack f4.fits
     FITSIO status = 414: error uncompressing image
     invalid ZDITHER0 value in file
     Error processing file: f4.fits
 
-It exits with status 158 (414 mod 256) and writes no `.fz` file.  This
-happens for any `BITPIX = -32` or `-64` image, with RICE, GZIP or
-HCOMPRESS, and with `-q N`, `-qz N` and `-qt N`.  Only `-g1 -q 0` and
-`-g2 -q 0` (no quantization) work.  Integer images are unaffected, and
-so is 4.7.0.  The source file doesn't matter: one written by fitsio
-fails the same way.
+`fpack` exits with status 158 (414 mod 256) and writes no `.fz` file.
 
-The rest of our `fpack` / `funpack` tests (integer images, tables,
-`funpack` on files rustfits wrote) pass with 4.8.0.  conda-forge's
-fitsio bundles its own cfitsio, so it is not affected.  Workaround:
-`cfitsio<4.8` in `conda-test-requirements.txt`.  Not reported upstream
-yet.
+The bug is in the library, not in `fpack`.  4.8.0 added a range check
+on `ZDITHER0` (1 to 10000) in `imcomp_get_compressed_image_par`.  But
+`imcomp_init_table` first writes `ZDITHER0` with the requested seed as
+a placeholder: 0 by default (pick from the clock) or -1 (pick from a
+checksum), replaced only when the first tile is compressed.  The header
+is re-read in between, so the check rejects the placeholder.
+
+- Fails: writing any quantized float image (`BITPIX` -32 or -64) with
+  the default seed or seed -1, with RICE, GZIP or HCOMPRESS.  A 2x2
+  image is enough.
+- Works: an explicit seed in 1 to 10000 (`fits_set_dither_seed`), no
+  quantization (`fpack -g1 -q 0`), integer images, tables, and reading
+  existing files, including ones astropy wrote.
+
+conda-forge's fitsio bundles its own cfitsio, so it is not affected
+until it picks up 4.8.0.  Workaround here: `cfitsio<4.8` in
+`conda-test-requirements.txt`.
+
+Reproducer and draft issue: `tools/cfitsio-repro/`
+(`zdither0_default_seed.c`, `bash run.sh zdither`).  Filed as cfitsio
+#206.
 
 ## fitsio (Python wrapper)
 
@@ -436,9 +447,13 @@ with cfitsio; their source + draft issue text live in
    macOS aborts on it; glibc tolerates the overrun, so the repro is
    built against an ASAN cfitsio to make it fail on Linux.
 
+4. **Entry 17 — 4.8.0 default dither seed** → cfitsio **#206**.
+   `zdither0_default_seed.c`: write a 2×2 float image compressed with
+   the default seed, or `fpack` an uncompressed one → status 414.
+
 Investigated, **not** filed on cfitsio:
 
-4. **Entry 6 — setitem `free()` corruption** — the pure-C probe
+5. **Entry 6 — setitem `free()` corruption** — the pure-C probe
    (`setitem_sweep_corruption.c`) runs clean, so this is not a
    cfitsio bug; it belongs to the fitsio wrapper.  File there if
    pursued.
