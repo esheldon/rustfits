@@ -270,12 +270,18 @@ impl HduOffsets {
 // protects the Vec itself; individual HduOffsets are lock-free atomics.
 pub(crate) struct FileLayout {
     pub(crate) hdus: Mutex<Vec<Arc<HduOffsets>>>,
+    // True if the file had bytes after its last HDU when it was opened.
+    // They are not FITS data.  Appending an HDU removes them and clears
+    // this; see "Bytes after the last HDU" in
+    // docs/internal/file-layout.md.
+    pub(crate) trailing_bytes: AtomicBool,
 }
 
 impl FileLayout {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(FileLayout {
             hdus: Mutex::new(Vec::new()),
+            trailing_bytes: AtomicBool::new(false),
         })
     }
 }

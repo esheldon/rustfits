@@ -3,6 +3,8 @@ repack() behaviour shared by tables with variable-length columns,
 compressed images and compressed tables.
 """
 
+import struct
+
 import numpy as np
 import pytest
 
@@ -110,3 +112,88 @@ def test_repack_refuses_heap_not_after_main_table(tmp_path, write):
         assert fobj.read() == raw
     with rustfits.FITS(fname) as fits:
         assert_same(fits[1].read(), expected)
+
+
+def _big_vla_data():
+    rng = np.random.default_rng(3)
+    data = np.zeros(400, dtype=[("id", "i4"), ("v", "O")])
+    data["id"] = np.arange(400)
+    for i in range(400):
+        data["v"][i] = rng.integers(0, 2**31 - 1, size=40).astype("i4")
+    return data
+
+
+def _damage_last_tile(fname, what):
+    """
+    Damage the last tile of column `v` in the compressed table that is
+    HDU 1: either the descriptor in the main table, which then points
+    past the heap, or the compressed bytes it points at.
+    """
+    with rustfits.FITS(fname) as fits:
+        header = fits[1].header
+        row_bytes = header["NAXIS1"]
+        n_tiles = header["NAXIS2"]
+        pcount = header["PCOUNT"]
+    with open(fname, "rb") as fobj:
+        raw = bytearray(fobj.read())
+    start, _ = hdu_extents(bytes(raw))[1]
+    pos = start
+    while b"END".ljust(80) not in (
+        bytes(raw[pos + i : pos + i + 80]) for i in range(0, BLOCK, 80)
+    ):
+        pos += BLOCK
+    data_start = pos + BLOCK
+
+    # One 16-byte (length, offset) descriptor per column; `v` is second.
+    desc = data_start + (n_tiles - 1) * row_bytes + 16
+    length, offset = struct.unpack(">qq", raw[desc : desc + 16])
+    if what == "descriptor":
+        raw[desc : desc + 16] = struct.pack(">qq", length, pcount + 5)
+    else:
+        blob = data_start + n_tiles * row_bytes + offset
+        raw[blob : blob + length] = b"\xff" * length
+    with open(fname, "wb") as fobj:
+        fobj.write(raw)
+
+
+@pytest.mark.parametrize("what", ["descriptor", "compressed bytes"])
+@pytest.mark.parametrize("last", [True, False])
+def test_failed_repack_leaves_file_unchanged(tmp_path, what, last):
+    """
+    repack() of a compressed table with variable-length columns copies
+    the cells to space after the HDU while it reads the descriptors.  If
+    it meets a damaged tile on the way, it must give that space back:
+    left there, it makes the file impossible to open.
+    """
+    fname = str(tmp_path / "t.fits")
+    data = _big_vla_data()
+    other = np.arange(100, dtype="f4")
+    with rustfits.FITS(fname, "w+") as fits:
+        fits.write_table(
+            data, var_dtypes={"v": "i4"}, compress=True, ztilelen=50
+        )
+        if not last:
+            fits.write_image(other, extname="other")
+    _damage_last_tile(fname, what)
+    with open(fname, "rb") as fobj:
+        raw = fobj.read()
+
+    def check(fits):
+        # Every tile but the last is intact.
+        assert_same(fits[1][:350], data[:350])
+        if not last:
+            assert_same(fits["other"].read(), other)
+
+    with rustfits.FITS(fname, "r+") as fits:
+        check(fits)
+        with pytest.raises((ValueError, OSError)):
+            fits[1].repack()
+        with open(fname, "rb") as fobj:
+            assert fobj.read() == raw
+        check(fits)
+
+    with open(fname, "rb") as fobj:
+        assert fobj.read() == raw
+    with rustfits.FITS(fname) as fits:
+        assert len(fits) == (2 if last else 3)
+        check(fits)

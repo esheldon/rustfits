@@ -193,6 +193,10 @@ Full detail in `docs/internal/file-layout.md`.
   `set_len` for this.  Writes, appends and assignments use
   `grow_data_section`, which never shrinks.  Self's offsets don't
   change.  VLA append also relocates the existing heap.
+- **Bytes after the last HDU** (legal: zero padding, "special
+  records") are ignored on open and not preserved on edits.  A new HDU
+  goes at the end of the last HDU, not the end of the file
+  (`FITS::append_hdu_bytes`); never `seek(End)` to place one.
 - **Never bare-`set_len` past a non-last HDU** — it overwrites the next
   HDU.  To get working space of unknown final size, use
   `grow_file_to_at_least`.
@@ -209,6 +213,8 @@ Full detail in `docs/internal/file-layout.md`.
   (`hdu_table/repack.rs`), which moves the cells in place or through
   space after the heap, rewrites the descriptors and shrinks.  ZTABLE
   with VLA columns shares only the last steps (`finish_heap_repack`).
+  A repack that fails before it changes the heap must give its working
+  space back.
   `repack`, `insert_column`, `delete_column` reject non-default `THEAP`.
 - **Heap model.**  `__setitem__` on VLA / compressed data appends new
   cells and orphans the old ones; PCOUNT grows until `repack()`.  A

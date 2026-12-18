@@ -552,6 +552,21 @@ fn parse_hdus_from_file(
                 Err(e) => return Err(PyIOError::new_err(e.to_string())),
             }
 
+            // After the last HDU a file may hold other blocks that are
+            // not an extension (FITS standard 4.0, section 3.5, "special
+            // records"): zero padding from tape blocking is the common
+            // case.  Every extension header starts with XTENSION, so a
+            // block here that doesn't is not one, and the HDUs end.
+            // The standard asks that such blocks not start with SIMPLE
+            // either; one that does is a second primary header, which
+            // `validate_header` rejects below.
+            if header_cards.is_empty() && !hdus.is_empty()
+                && &block[..8] != b"XTENSION"
+                && &block[..8] != b"SIMPLE  "
+            {
+                break;
+            }
+
             // FITS header bytes are restricted to printable ASCII (0x20-0x7E).
             // In strict mode (default) we reject; in lenient mode we substitute
             // each non-printable byte with an underscore so the file parses.
@@ -694,6 +709,11 @@ fn parse_hdus_from_file(
         if offset >= file.len().unwrap_or(0) {
             break;
         }
+    }
+
+    // `offset` is the end of the last HDU.
+    if !hdus.is_empty() && file.len().unwrap_or(0) > offset {
+        layout.trailing_bytes.store(true, Ordering::Release);
     }
 
     let _ = file.seek(SeekFrom::Start(0));
@@ -878,16 +898,25 @@ fn empty_primary_cards() -> Vec<String> {
 // freshly-constructed HduOffsets describing the appended bytes.
 // Caller is responsible for registering the offsets in the file's
 // layout and constructing the matching Py<HDU>.
+//
+// `hdus_end`, if given, is where the last HDU ends: anything the file
+// holds after it is removed first, so the new HDU follows directly.
 fn append_header_and_data_to_file(
     file: &FileHandle,
     cards: &[String],
     data_padded: u64,
+    hdus_end: Option<u64>,
 ) -> PyResult<Arc<HduOffsets>> {
     let mut guard = lock_file(file)?;
     let f = guard.as_mut()
         .ok_or_else(|| PyIOError::new_err("file is closed"))?;
     let io_err = |e: std::io::Error| PyIOError::new_err(e.to_string());
 
+    if let Some(hdus_end) = hdus_end {
+        if f.len().map_err(io_err)? > hdus_end {
+            f.set_len(hdus_end).map_err(io_err)?;
+        }
+    }
     f.seek(SeekFrom::End(0)).map_err(io_err)?;
     let header_start = f.stream_position().map_err(io_err)?;
 
@@ -1267,12 +1296,45 @@ impl FITS {
     // (and any future extension-creating method) so that the user
     // doesn't have to manually create a placeholder primary before
     // their first extension.
+    // Write a new HDU's header and allocate its data, after the last
+    // HDU.
+    //
+    // A file can have bytes after its last HDU that are not FITS data
+    // (see `parse_hdus_from_file`).  Writing the new HDU after them
+    // would hide it from every reader, so they are removed first, as
+    // cfitsio does.  The end of the last HDU comes from its header,
+    // and is only worked out for a file that had such bytes when it
+    // was opened.
+    fn append_hdu_bytes(
+        &self,
+        py: Python<'_>,
+        cards: &[String],
+        data_padded: u64,
+    ) -> PyResult<Arc<HduOffsets>> {
+        let mut hdus_end = None;
+        if self.layout.trailing_bytes.load(Ordering::Acquire) {
+            if let Some(last) = self.hdus.last() {
+                let hdu = last.bind(py).cast::<HDU>()?.borrow();
+                let cards_guard = hdu.header.lock()
+                    .map_err(|_| PyIOError::new_err("header lock poisoned"))?;
+                hdus_end = Some(
+                    hdu.offsets.data_offset()
+                        + calculate_data_size(&cards_guard),
+                );
+            }
+        }
+        let offsets = append_header_and_data_to_file(
+            &self.file, cards, data_padded, hdus_end)?;
+        self.layout.trailing_bytes.store(false, Ordering::Release);
+        Ok(offsets)
+    }
+
     fn ensure_primary(&mut self, py: Python<'_>) -> PyResult<()> {
         if !self.hdus.is_empty() {
             return Ok(());
         }
         let cards = empty_primary_cards();
-        let offsets = append_header_and_data_to_file(&self.file, &cards, 0)?;
+        let offsets = self.append_hdu_bytes(py, &cards, 0)?;
         self.finalize_hdu(py, &cards, offsets, HduKind::Image)
     }
 
@@ -1758,7 +1820,7 @@ impl FITS {
         let data_padded = data_section_padded(data_size);
 
         let offsets =
-            append_header_and_data_to_file(&self.file, &cards, data_padded)?;
+            self.append_hdu_bytes(py, &cards, data_padded)?;
         // Store the cfg with the RESOLVED tile_shape (the actual
         // on-disk value) so .compression.tile_shape returns the
         // real shape even when the user passed `Gzip1()` etc.
@@ -1854,8 +1916,7 @@ impl FITS {
         // first if the file has no HDUs yet (same as create_table_hdu).
         self.ensure_primary(py)?;
 
-        let offsets = append_header_and_data_to_file(
-            &self.file, &cards, data_padded)?;
+        let offsets = self.append_hdu_bytes(py, &cards, data_padded)?;
         self.finalize_hdu(
             py, &cards, offsets,
             HduKind::CompressedTable {
@@ -2653,7 +2714,7 @@ impl FITS {
         let data_padded = data_section_padded(data_size);
 
         let offsets =
-            append_header_and_data_to_file(&self.file, &cards, data_padded)?;
+            self.append_hdu_bytes(py, &cards, data_padded)?;
         self.finalize_hdu(py, &cards, offsets, HduKind::Image)
     }
 
@@ -2824,8 +2885,7 @@ impl FITS {
         // first if the file has no HDUs yet.
         self.ensure_primary(py)?;
 
-        let offsets = append_header_and_data_to_file(
-            &self.file, &table_cards, data_padded)?;
+        let offsets = self.append_hdu_bytes(py, &table_cards, data_padded)?;
         self.finalize_hdu(py, &table_cards, offsets, HduKind::Table)
     }
 
@@ -2909,8 +2969,7 @@ impl FITS {
         // empty image first if needed.
         self.ensure_primary(py)?;
 
-        let offsets = append_header_and_data_to_file(
-            &self.file, &cards, data_padded,
+        let offsets = self.append_hdu_bytes(py, &cards, data_padded,
         )?;
         // The space is allocated as NUL bytes, which aren't allowed in
         // an ASCII table.  Blank fields read as 0 or an empty string.

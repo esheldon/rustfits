@@ -423,6 +423,19 @@ Reproducer and draft issue: `tools/cfitsio-repro/`
 - **Workaround:** rustfits requires Gzip1/Gzip2 for unquantized
   floats and rejects the lossy combos with a pointed error.
 
+### 18. `append` after trailing bytes writes an HDU nothing can find
+
+- **Trigger:** `astropy.io.fits.append(fname, data)` on a file with
+  bytes after its last HDU that are not a whole block (100 zero bytes
+  is enough).  astropy 8.0.3.
+- **Symptom:** astropy warns "Unexpected extra padding at the end of
+  the file", then writes the new HDU after the padding, at an offset
+  that is not a multiple of 2880.  On reopen astropy and fitsio see
+  the old HDUs only.  cfitsio writes the new HDU over the padding.
+- **Documented:** `docs/internal/file-layout.md`, "Bytes after the
+  last HDU".  rustfits 0.1.9 and earlier had the same bug.
+- **Not reported upstream.**
+
 ---
 
 ## Filing cfitsio issues
