@@ -250,6 +250,30 @@ Everything else is documented inline at the cited locations.
   doesn't support the mask either.
 - **Upstream status:** not filed.
 
+### 17. `fpack` 4.8.0 fails on every float image with dithering
+
+Found 2026-12-18, when conda-forge moved from cfitsio 4.7.0 to 4.8.0 and
+CI started failing.  `fpack` (reports itself as 1.7.0, CFITSIO 4.080)
+compresses the image and then fails while checking its own output:
+
+    $ fpack f4.fits
+    FITSIO status = 414: error uncompressing image
+    invalid ZDITHER0 value in file
+    Error processing file: f4.fits
+
+It exits with status 158 (414 mod 256) and writes no `.fz` file.  This
+happens for any `BITPIX = -32` or `-64` image, with RICE, GZIP or
+HCOMPRESS, and with `-q N`, `-qz N` and `-qt N`.  Only `-g1 -q 0` and
+`-g2 -q 0` (no quantization) work.  Integer images are unaffected, and
+so is 4.7.0.  The source file doesn't matter: one written by fitsio
+fails the same way.
+
+The rest of our `fpack` / `funpack` tests (integer images, tables,
+`funpack` on files rustfits wrote) pass with 4.8.0.  conda-forge's
+fitsio bundles its own cfitsio, so it is not affected.  Workaround:
+`cfitsio<4.8` in `conda-test-requirements.txt`.  Not reported upstream
+yet.
+
 ## fitsio (Python wrapper)
 
 ### 6. compressed-image `__setitem__` sweep `free(): invalid next size` — NOT a real bug (non-local corruption)
