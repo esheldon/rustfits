@@ -20,11 +20,18 @@ else stays private to its file.
   `set_capacity` / `clear` / `used_bytes` / `capacity` surface; values
   are `Arc<Vec<u8>>` so callers clone the Arc out under the lock and
   decode work runs lock-free.
+- `src/heap_writer.rs` — `HeapWriter`, used by the compressed-table
+  write / append / setitem paths and by every repack that can't move its
+  cells in place.  It takes the new heap bytes one piece at a time and
+  hands out their heap offsets.  For the last HDU they go straight to
+  their place; otherwise to working space at the end of the file, and
+  `finish` moves the later HDUs once and copies them in.  See "Working
+  space" in `file-layout.md`.
 - `src/common.rs` — `FileHandle`, `TaintFlag`, `HduOffsets`, `FileLayout`,
   `lock_file`, `check_not_tainted`, `resize_data_section` /
   `grow_data_section` (every data-section resize; built on
   `shift_file_tail_and_update_offsets` and its backward mirror),
-  `write_data_fill`, `grow_file_to_at_least`, `stream_copy_in_file`,
+  `write_data_fill`, `stream_copy_in_file`,
   `BLOCK_SIZE`/`CARD_SIZE`/`CARDS_PER_BLOCK`,
   `parse_keyword`, `parse_string_keyword`, `byteswap_in_place`,
   `RawBuffer`.  File primitives plus the shared byte-shift helper that

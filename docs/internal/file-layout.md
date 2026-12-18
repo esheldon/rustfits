@@ -96,8 +96,8 @@ PCOUNT) afterwards with the usual disk-write-before-commit order.
 
 `old_data_bytes` has to be the size the data has in the file at that
 moment.  That is the size the header gives (`NAXIS1 * NAXIS2 + PCOUNT`
-for tables and compressed HDUs), plus any working space taken with
-`grow_file_to_at_least`.
+for tables and compressed HDUs): no operation leaves a data section
+longer than its header says (see "Working space" below).
 
 `grow_data_section` is the same call, but does nothing when the new size
 is smaller.  Writes, appends and assignments use it: a second `write()`
@@ -105,12 +105,47 @@ with less data keeps the space the HDU has (see `pcount_after_write`),
 since only `repack()` gives space back.  Column insert / delete and
 `repack()` call `resize_data_section` directly.
 
-`grow_file_to_at_least` is a different tool: it makes sure there is room
-for at least so many bytes, measured from what is in the file (the next
-HDU's start, or the file length).  The compressed-table writers call it
-once per blob while the heap grows, and repack uses it for its working
-space.  It doesn't zero the gap, so those paths end with
-`write_data_fill`.
+### Working space: adding to a heap piece by piece
+
+A write, append, assignment or repack on a compressed table encodes one
+(tile, column) blob at a time, and doesn't know the total size until the
+last one.  Growing the data section as the blobs come would move every
+later HDU each time the heap crosses a block boundary: (blocks added) x
+(bytes behind the HDU), which made a 6 MB append in front of a 200 MB
+image take more than ten minutes through 0.1.9.
+
+`HeapWriter` (`src/heap_writer.rs`) is where those blobs go instead:
+
+- **Nothing follows the HDU** (the usual case): each blob is written
+  straight to its final place, and the file grows as it goes.
+- **Something follows**: the blobs are written to working space at the
+  end of the file, after everything else.  `finish(new_pcount)` then
+  calls `grow_data_section` once, with the exact size, which moves the
+  later HDUs and the working space behind them; copies the working
+  space into the gap; and cuts the file back.
+- **Repack** (`replace = true`) always uses the working space, also for
+  the last HDU, because it reads the old heap while it builds the new
+  one.  `finish` copies the new heap over the old one, and the caller
+  shrinks the data section afterwards.
+
+In all three, the HDU is only read until `finish`.  That includes the
+existing heap when an append makes the main table longer: it stays where
+it is, the readers use `old_heap_start()`, and `finish` moves it behind
+the new descriptor rows.  The writer hands out heap offsets
+(`write`, `copy_from_old_heap`, `cursor`), which don't depend on where
+the bytes are at that moment.
+
+So a failure while encoding (a bad value in a late row, a blob that
+doesn't decompress) or a killed process leaves every HDU as it was.
+Dropping the writer without `finish` cuts the file back to its old
+length and re-zeroes the fill, which blobs written straight to their
+place may have started in.  The exception is a second full `write()` on
+the last HDU, which writes over the existing heap from its start.
+After a kill, what is left of the working space is bytes after the last
+HDU, which are ignored on open (below).
+
+`FITS._tail_moves` counts the moves of later bytes, for tests:
+`tests/test_table_compressed_working_space.py`.
 
 **Bytes after the last HDU.**  A file can have bytes after its last
 HDU that are not FITS data: a partial block, or whole blocks that don't
@@ -124,10 +159,7 @@ What happens to these bytes on edits is not specified, and the docs say
 so:
 
 - `resize_data_section` moves them with the end of the data, like later
-  HDUs.
-- `grow_file_to_at_least` treats them as free space, so a compressed
-  table's heap or repack's working space can grow over them.  What is
-  left is always the end of the original bytes, from a block boundary.
+  HDUs.  `HeapWriter` puts its working space after them.
 - A new HDU removes them: `FITS::append_hdu_bytes` truncates the file
   at the end of the last HDU first (as cfitsio does).  Written after
   them, the HDU would be hidden from every reader, and misaligned if
@@ -147,11 +179,10 @@ data writes that follow DOES taint.
 
 FITS requires the bytes between the end of the data and the end of its
 last block to be zeros, or spaces for ASCII tables.  Anything that moves
-the end of the data must leave the fill right: shrinking leaves old data
-there, and `grow_file_to_at_least` leaves a copy of the next HDU's
-header.  `write_data_fill` (common.rs) writes it; repack, column
-insert / delete and the compressed-table write / append / setitem paths
-all end with it.  `tests/test_hdu_resize_mid_file.py` checks the fill
+the end of the data must leave the fill right: shrinking, for one,
+leaves old data there.  `write_data_fill` (common.rs) writes it; repack,
+column insert / delete and `HeapWriter::finish` (the compressed-table
+write / append / setitem paths) all end with it.  `tests/test_hdu_resize_mid_file.py` checks the fill
 for every resizing operation; add new ones to its `CASES`.
 
 ## Heap repack: drop orphans + shrink the file
@@ -186,29 +217,23 @@ Each HDU type has its own descriptor walk; everything else is shared, in
    - In place: `stream_copy_in_file` each cell.  This is the usual case
      after assignments, which leave the orphans in front of the cells
      written last.
-   - Otherwise: `grow_file_to_at_least(main + current_pcount +
-     new_pcount)` for working space after the heap, copy each cell to
-     its new offset there, then copy the whole new heap back in one
-     front-to-back pass (the destination is lower, so that is safe).
+   - Otherwise: build the new heap through a `HeapWriter` in working
+     space at the end of the file (see "Working space" above), copying
+     the cells in their new order; `finish` copies it over the old heap.
 3. **`finish_heap_repack`** (shared).  Write the main table,
-   `resize_data_section` from the size the data has now (including the
-   working space) to `main + new_pcount`, `write_data_fill`, then update
-   PCOUNT with the usual disk-write-before-commit header rewrite.
+   `resize_data_section` to `main + new_pcount`, `write_data_fill`,
+   then update PCOUNT with the usual disk-write-before-commit header
+   rewrite.
 4. The compressed HDUs clear their tile cache.
 
 **ZTABLE with VLA columns** (`repack_compressed_table_heap_vla`) has a
 second level of descriptors inside gzip-compressed blobs, so the new
 heap can't be planned from the main table alone.  It always builds the
-new heap in the working space, re-compressing each blob, copies it back
-and then calls `finish_heap_repack`.  The staging loop
-(`stage_live_bytes`) only reads the table and the heap, so if it stops
-on a bad descriptor or a blob that doesn't decompress, the caller gives
-the working space back (`release_working_space`: `resize_data_section`
-to the old size, then `write_data_fill`, because the working space
-starts inside the fill) and the file is byte-for-byte what it was.
-Left in place, the working space makes the data section longer than
-the header says, and the file can't be opened again.  A tainting
-failure skips this.
+new heap through a `HeapWriter`, re-compressing each blob, and then
+calls `finish_heap_repack`.  If it stops on a bad descriptor or a blob
+that doesn't decompress, the file is byte-for-byte what it was.  (In
+0.1.9 the working space stayed in the file, which then could not be
+opened.)
 
 **THEAP.**  All of them refuse a file whose `THEAP` is not
 `NAXIS1 * NAXIS2` (`require_default_theap`), because the new heap is

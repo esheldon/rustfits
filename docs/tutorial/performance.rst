@@ -1015,9 +1015,8 @@ Two takeaways:
    VLA, ZIMAGE, and ZTABLE.  All three share the same
    streaming + staging implementation (a ~1 MiB chunk plus
    the descriptor table + a small move-plan vector;
-   documented in CLAUDE.md under "Heap repack").  The shared
-   primitives ``stream_copy_in_file`` and
-   ``grow_file_to_at_least`` live in ``src/common.rs``.
+   documented in ``docs/internal/file-layout.md`` under "Heap
+   repack").
 
 2. **The rewrite cycle (2026-05-31) was driven by a real
    in-place-modify-large-compressed-image workload** needing

@@ -10,10 +10,11 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::Ordering;
 
 use crate::common::{
-    check_not_tainted, grow_file_to_at_least, lock_file, parse_keyword,
+    check_not_tainted, lock_file, parse_keyword,
     resize_data_section, stream_copy_in_file, write_data_fill,
 };
 use crate::hdu::HDU;
+use crate::heap_writer::HeapWriter;
 use crate::header::rewrite_header_to_disk;
 
 use super::columns::{bytes_per_element, parse_columns};
@@ -99,8 +100,7 @@ pub(crate) fn compact_heap(
 }
 
 // Move the live cells to their new offsets.  Returns the size the data
-// section has in the file afterwards, which is larger than before if
-// the cells had to go through space after the heap.
+// section has in the file afterwards, which is the size it had before.
 fn move_heap_cells(
     super_: &HDU,
     data_offset: u64,
@@ -142,30 +142,20 @@ fn move_heap_cells(
         return Ok(main_bytes + current_pcount);
     }
 
-    // Otherwise build the new heap in space after the old one, then
-    // copy it back as a whole.  The copy back goes to lower offsets, so
-    // front to back is safe.  `grow_file_to_at_least` moves any later
-    // HDUs out of the way.
-    let staged_data_bytes = main_bytes + current_pcount + new_pcount;
-    grow_file_to_at_least(
-        &super_.file, &super_.layout, data_offset,
-        staged_data_bytes, &super_.tainted,
+    // Otherwise build the new heap in working space at the end of the
+    // file, in its final order, and let the writer copy it over the
+    // old one.
+    let mut heap = HeapWriter::begin(
+        &super_.file, &super_.layout, &super_.tainted, data_offset,
+        main_bytes, current_pcount, main_bytes, 0, true,
     )?;
-    let staging_start = heap_start + current_pcount;
+    moves.sort_by_key(|m| m.new_off);
     for m in moves.iter() {
-        stream_copy_in_file(
-            &super_.file,
-            heap_start + m.old_off, staging_start + m.new_off, m.length,
-            &mut buf, CHUNK, &super_.tainted,
-            "repack: copy to staging",
-        )?;
+        let new_off = heap.copy_from_old_heap(
+            m.old_off, m.length, "repack: copy to working space")?;
+        debug_assert_eq!(new_off, m.new_off);
     }
-    stream_copy_in_file(
-        &super_.file, staging_start, heap_start, new_pcount,
-        &mut buf, CHUNK, &super_.tainted,
-        "repack: copy back from staging",
-    )?;
-    Ok(staged_data_bytes)
+    heap.finish(new_pcount)
 }
 
 // The steps after the cells are in place: write the main table, give

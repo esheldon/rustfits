@@ -542,7 +542,10 @@ worth checking comes up; cross items off as they ship.
     RSS at any heap size.  Shared primitives in `src/common.rs`:
     `stream_copy_in_file` (chunked in-file copy) and
     `grow_file_to_at_least` (allocates staging room, shifting
-    later HDUs forward when needed).
+    later HDUs forward when needed).  (2026-12:
+    `grow_file_to_at_least` is gone; the staging room is now
+    `HeapWriter`'s working space at the end of the file.  See
+    "Working space" in `file-layout.md`.)
 
     | Flavor | Heap | Before | After |
     |---|---|---|---|

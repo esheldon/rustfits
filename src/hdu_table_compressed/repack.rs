@@ -2,13 +2,10 @@
 
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::atomic::Ordering;
+use std::io::{Read, Seek, SeekFrom};
 
-use crate::common::{
-    grow_file_to_at_least, lock_file, parse_keyword, resize_data_section,
-    stream_copy_in_file, write_data_fill,
-};
+use crate::common::{lock_file, parse_keyword};
+use crate::heap_writer::HeapWriter;
 use crate::hdu::HDU;
 use crate::hdu_table::{
     compact_heap, finish_heap_repack, parse_columns, read_descriptor,
@@ -123,32 +120,27 @@ pub(crate) fn repack_compressed_table_heap(
     Ok(())
 }
 
-// VLA-aware repack.  Walks every (tile, col) in scan order:
+// VLA-aware repack.  Builds the new heap through a `HeapWriter`, in
+// working space at the end of the file, walking every (tile, col) in
+// scan order:
 //
-//   - Fixed col: stream-copy the existing column blob to the
-//     staging area; record new (offset, length) for the main
-//     descriptor.
-//   - VLA col: read + decompress the dual-descriptor blob; walk
-//     each row, stream-copy live per-cell compressed bytes from
-//     their old heap position to staging, rewrite cvlastart in
-//     the in-RAM blob; re-GZIP the blob; write the freshly
-//     gzipped blob to staging; record new (offset, length) for
-//     the main descriptor.
+//   - Fixed col: copy the existing column blob; record its new
+//     (offset, length) for the main descriptor.
+//   - VLA col: read + decompress the dual-descriptor blob; copy each
+//     row's live compressed cell bytes, rewriting cvlastart in the
+//     in-RAM blob; re-GZIP the blob and add it; record its new
+//     (offset, length) for the main descriptor.
 //
-// Staging area sits past the current heap (writes never clobber
-// reads from the old heap).  After all (tile, col) processed,
-// one big front-to-back stream copy moves staging[0..new_pcount]
-// to heap_start[0..new_pcount] — safe because dst < src by at
-// least `current_pcount` so chunks read past the cursor stay
-// untouched.  Then file shrink + descriptor rewrite + PCOUNT
-// update + cache clear, mirroring the fixed-only path's tail.
+// Once every (tile, col) is done, the writer copies the new heap over
+// the old one.  Then descriptor rewrite + file shrink + PCOUNT update
+// + cache clear, as in the fixed-only path.
 //
 // Memory bound: ~1 MiB chunk + one decompressed dual-desc blob
 // at a time (`rowspertile * (width_orig + 16)` bytes) + one
-// gzipped blob held briefly while staging it + the descriptor
-// table + the per-(tile, col) move-plan vector (~32 bytes per
-// entry).  No heap-in-RAM allocation.  Staging temporarily
-// roughly doubles the file's heap region; reclaimed on shrink.
+// gzipped blob held briefly + the descriptor table + the
+// per-(tile, col) move-plan vector (~32 bytes per entry).  No
+// heap-in-RAM allocation.  The file is temporarily longer by the size
+// of the new heap.
 //
 // ZPCOUNT is the ORIGINAL (uncompressed) heap size, invariant
 // under repack (we don't change which cells exist or their
@@ -166,7 +158,6 @@ fn repack_compressed_table_heap_vla(
     data_offset: u64,
 ) -> PyResult<()> {
     let desc_bytes_u64 = (n_tiles * descriptor_row_width) as u64;
-    let heap_start = data_offset + desc_bytes_u64;
     let ztilelen = parse_keyword(cards, "ZTILELEN")
         .unwrap_or(0).max(0) as usize;
     let total_nrows = parse_keyword(cards, "ZNAXIS2")
@@ -175,49 +166,23 @@ fn repack_compressed_table_heap_vla(
     let mut desc_table =
         read_main_table(super_, data_offset, desc_bytes_u64)?;
 
-    // Stage the live bytes after the heap.  Until the copy back below,
-    // the table and its heap are untouched, so if staging stops on a
-    // bad descriptor or a blob that doesn't decompress, taking the
-    // working space away puts the file back as it was.  Leaving it
-    // would make the data section longer than the header says, and the
-    // file could not be opened again.
-    let heap_bytes = desc_bytes_u64 + current_pcount;
-    let mut reserved = heap_bytes;
-    let staged = stage_live_bytes(
+    // Build the new heap in working space at the end of the file,
+    // reading the old one.  If that stops on a bad descriptor or a blob
+    // that doesn't decompress, dropping the writer removes the working
+    // space and the file is as it was.
+    let mut heap = HeapWriter::begin(
+        &super_.file, &super_.layout, &super_.tainted, data_offset,
+        desc_bytes_u64, current_pcount, desc_bytes_u64, 0, true,
+    )?;
+    let new_main_descs = stage_live_bytes(
         super_, columns, &desc_table, n_tiles, descriptor_row_width,
-        current_pcount, data_offset, ztilelen, total_nrows, &mut reserved,
-    );
-    let (new_main_descs, new_pcount) = match staged {
-        Ok(staged) => staged,
-        Err(e) => {
-            if super_.tainted.load(Ordering::Acquire) {
-                return Err(e);
-            }
-            return match release_working_space(
-                super_, data_offset, reserved, heap_bytes,
-            ) {
-                Ok(()) => Err(e),
-                Err(e2) => Err(PyIOError::new_err(format!(
-                    "{}; then removing the working space after the heap \
-                     failed: {}", e, e2))),
-            };
-        }
-    };
-    let staging_start = heap_start + current_pcount;
-    const CHUNK: u64 = 1 << 20;
-    let mut copy_buf: Vec<u8> = Vec::new();
-
-    // Back-copy staging[0..new_pcount] → heap[0..new_pcount] in
-    // ONE chunked copy.  Front-to-back is safe: dst = heap_start
-    // + k, src = heap_start + current_pcount + k, so dst < src
-    // by current_pcount > 0 for every k.
-    if new_pcount > 0 {
-        stream_copy_in_file(
-            &super_.file, staging_start, heap_start, new_pcount,
-            &mut copy_buf, CHUNK, &super_.tainted,
-            "repack-vla: copy staging to heap",
-        )?;
-    }
+        current_pcount, ztilelen, total_nrows, &mut heap,
+    )?;
+    let new_pcount = heap.cursor();
+    // The new heap replaces the old one.  It can be a little larger
+    // than the old one if the old one had no unused bytes, because the
+    // descriptor blobs are compressed again.
+    let data_bytes = heap.finish(new_pcount)?;
 
     // Rewrite descriptor table with new (offset, length).
     for (tile_idx, col_idx, new_off, length) in &new_main_descs {
@@ -228,11 +193,10 @@ fn repack_compressed_table_heap_vla(
             .copy_from_slice(&(*new_off as i64).to_be_bytes());
     }
 
-    // The staging area grew the data section to `reserved` bytes; this
-    // also takes it back.  ZPCOUNT is the size of the original heap,
-    // which repack doesn't change.
+    // ZPCOUNT is the size of the original heap, which repack doesn't
+    // change.
     finish_heap_repack(
-        super_, data_offset, &desc_table, reserved, new_pcount,
+        super_, data_offset, &desc_table, data_bytes, new_pcount,
     )?;
     cache.clear();
     Ok(())
@@ -242,13 +206,10 @@ fn repack_compressed_table_heap_vla(
 // (tile, column, offset, length).
 type NewDescriptor = (usize, usize, u64, u64);
 
-// Copy every live blob of a compressed table with variable-length
-// columns to working space after its heap, in (tile, column) order,
-// and return the new (tile, column, offset, length) descriptors and the
-// size of the compacted heap.  The table and the heap are only read.
-//
-// `reserved` is kept at the number of data bytes the file has room for,
-// so the caller can give the working space back if this fails.
+// Add every live blob of a compressed table with variable-length
+// columns to the new heap, in (tile, column) order, and return the new
+// (tile, column, offset, length) descriptors.  The table and the old
+// heap are only read.
 #[allow(clippy::too_many_arguments)]
 fn stage_live_bytes(
     super_: &HDU,
@@ -257,35 +218,17 @@ fn stage_live_bytes(
     n_tiles: usize,
     descriptor_row_width: usize,
     current_pcount: u64,
-    data_offset: u64,
     ztilelen: usize,
     total_nrows: usize,
-    reserved: &mut u64,
-) -> PyResult<(Vec<NewDescriptor>, u64)> {
+    heap: &mut HeapWriter,
+) -> PyResult<Vec<NewDescriptor>> {
     let ncols = columns.len();
-    let desc_bytes_u64 = desc_table.len() as u64;
-    let heap_start = data_offset + desc_bytes_u64;
+    let heap_start = heap.old_heap_start();
 
-    // Move plan: for each (tile, col), the new (offset, length)
-    // of its main-table descriptor pointing into the compacted
-    // heap.  (0, 0) for any (tile, col) whose source descriptor
-    // was already empty — preserves the encode_vla_column_tile
-    // convention.
+    // (0, 0) for any (tile, col) whose source descriptor was already
+    // empty, which keeps the encode_vla_column_tile convention.
     let mut new_main_descs: Vec<NewDescriptor> =
         Vec::with_capacity(n_tiles * ncols);
-
-    let staging_start = heap_start + current_pcount;
-    let mut staging_cursor: u64 = 0;
-    const CHUNK: u64 = 1 << 20;
-    let mut copy_buf: Vec<u8> = Vec::new();
-    // grow_file_to_at_least wants bytes-after-data_offset.  The
-    // staging area starts at staging_start = data_offset +
-    // desc_bytes + current_pcount, so each write of `n` bytes
-    // through cursor `c` reaches up to (desc_bytes + current_pcount
-    // + c + n) bytes past data_offset.  Forgetting desc_bytes here
-    // under-shifts the trailing HDU by `desc_bytes` (= 64 bytes for
-    // a typical multi-col 1QB descriptor row), enough for staging
-    // writes to clobber the start of HDU N+1's header.
 
     for tile_idx in 0..n_tiles {
         for (col_idx, col) in columns.iter().enumerate() {
@@ -314,31 +257,18 @@ fn stage_live_bytes(
             }
 
             if col.var_kind.is_none() {
-                // Fixed col blob: stream-copy old → staging at
-                // current cursor.
-                let want_total = desc_bytes_u64
-                    + current_pcount + staging_cursor + old_length;
-                grow_file_to_at_least(
-                    &super_.file, &super_.layout, data_offset,
-                    want_total, &super_.tainted,
-                )?;
-                *reserved = want_total;
-                stream_copy_in_file(
-                    &super_.file, heap_start + old_offset,
-                    staging_start + staging_cursor, old_length,
-                    &mut copy_buf, CHUNK, &super_.tainted,
-                    "repack-vla: stage fixed col blob",
+                // Fixed col blob: copied as it is.
+                let new_offset = heap.copy_from_old_heap(
+                    old_offset, old_length,
+                    "repack-vla: copy fixed col blob",
                 )?;
                 new_main_descs.push((tile_idx, col_idx,
-                    staging_cursor, old_length));
-                staging_cursor += old_length;
+                    new_offset, old_length));
                 continue;
             }
 
             // VLA column path.  Read + decompress the existing
-            // dual-descriptor blob from the heap (NOT staging —
-            // staging is past current_pcount, sources live in
-            // [0, current_pcount)).
+            // dual-descriptor blob from the old heap.
             let width_orig = match col.var_kind {
                 Some('P') => 8usize,
                 Some('Q') => 16usize,
@@ -371,7 +301,7 @@ fn stage_live_bytes(
                 gzip_decompress_bytes(&compressed_old, expected_blob_size)?;
             let comp_desc_start = rowspertile * width_orig;
 
-            // Per-row: stream-copy live cell bytes to staging,
+            // Per-row: copy live cell bytes to the new heap,
             // rewrite cvlastart in the in-RAM blob.  Empty cells
             // (cvlalen == 0) keep descriptor (0, 0).
             for r in 0..rowspertile {
@@ -399,78 +329,27 @@ fn stage_live_bytes(
                         cvlastart_old.wrapping_add(cvlalen),
                         current_pcount)));
                 }
-                let cvlastart_new = staging_cursor;
-                let want_total = desc_bytes_u64
-                    + current_pcount + staging_cursor + cvlalen;
-                grow_file_to_at_least(
-                    &super_.file, &super_.layout, data_offset,
-                    want_total, &super_.tainted,
+                let cvlastart_new = heap.copy_from_old_heap(
+                    cvlastart_old, cvlalen,
+                    "repack-vla: copy VLA cell bytes",
                 )?;
-                *reserved = want_total;
-                stream_copy_in_file(
-                    &super_.file, heap_start + cvlastart_old,
-                    staging_start + cvlastart_new, cvlalen,
-                    &mut copy_buf, CHUNK, &super_.tainted,
-                    "repack-vla: stage VLA cell bytes",
-                )?;
-                staging_cursor += cvlalen;
                 write_descriptor(
                     'Q', cvlalen as usize, cvlastart_new as usize,
                     &mut blob[comp_off..comp_off + 16],
                 );
             }
 
-            // Re-GZIP the blob (compressed descriptors now point
-            // at the staging-area cvlastart values).  Write to
-            // staging at the current cursor.
+            // Re-GZIP the blob, whose compressed descriptors now
+            // point at the new offsets.
             let gzipped = encode_gzip1(&blob, None)?;
-            let blob_new_offset = staging_cursor;
             let blob_new_length = gzipped.len() as u64;
-            let want_total = desc_bytes_u64
-                + current_pcount + staging_cursor + blob_new_length;
-            grow_file_to_at_least(
-                &super_.file, &super_.layout, data_offset,
-                want_total, &super_.tainted,
-            )?;
-            *reserved = want_total;
-            {
-                let mut g = lock_file(&super_.file)?;
-                let f = g.as_mut()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.seek(SeekFrom::Start(staging_start + staging_cursor))
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?;
-                f.write_all(&gzipped).map_err(|e| {
-                    super_.tainted.store(true, Ordering::Release);
-                    PyIOError::new_err(format!(
-                        "repack-vla: stage dual-descriptor blob \
-                         write for tile {} col '{}': {}; close + reopen",
-                        tile_idx, col.name, e))
-                })?;
-            }
-            staging_cursor += blob_new_length;
+            let blob_new_offset = heap.write(&gzipped, "repack-vla")?;
             new_main_descs.push((tile_idx, col_idx,
                 blob_new_offset, blob_new_length));
         }
     }
 
-    Ok((new_main_descs, staging_cursor))
-}
-
-// Take back the working space a failed repack reserved after the heap,
-// and restore the fill it wrote over.
-fn release_working_space(
-    super_: &HDU,
-    data_offset: u64,
-    reserved: u64,
-    heap_bytes: u64,
-) -> PyResult<()> {
-    resize_data_section(
-        &super_.file, &super_.layout, data_offset,
-        reserved, heap_bytes, &super_.tainted,
-    )?;
-    write_data_fill(
-        &super_.file, data_offset, heap_bytes, 0, &super_.tainted,
-    )
+    Ok(new_main_descs)
 }
 
 // `stream_copy_in_file` moved to `src/common.rs` so the ZIMAGE-side
