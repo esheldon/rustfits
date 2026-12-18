@@ -2,16 +2,11 @@
 // defaults, per-column prep (ColPrep), tile-slab encode helpers, and
 // the ZTABLE header build.
 
-use pyo3::exceptions::{PyIOError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::io::{Seek, SeekFrom};
-use std::sync::Arc;
 
-use crate::common::{
-    lock_file,
-    FileHandle, FileLayout, RawBuffer, TaintFlag,
-};
+use crate::common::RawBuffer;
 use crate::zimage::compression_config::CompressionConfigKind;
 use crate::hdu_table::{
     apply_transform_cell,
@@ -20,7 +15,7 @@ use crate::hdu_table::{
 };
 use crate::zimage::CompressionAlgorithm;
 
-use crate::common::grow_file_to_at_least;
+use crate::heap_writer::HeapWriter;
 
 fn default_table_algorithm(letter: char) -> CompressionAlgorithm {
     match letter {
@@ -364,7 +359,6 @@ pub(crate) fn prepare_fixed_column<'py>(
 // (tile_idx, col_idx).  Used by both the write path (after building
 // the slab via per-cell transforms) and the append-merge path
 // (slab is already in hand from decoded-old + new-transformed bytes).
-// Returns the updated heap_cursor.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_be_slab_to_heap_and_record(
     slab: &[u8],
@@ -375,44 +369,20 @@ pub(crate) fn encode_be_slab_to_heap_and_record(
     gzip_level: Option<u32>,
     tile_idx: usize,
     col_idx: usize,
-    col_name: &str,
     descriptor_row_width: usize,
-    heap_start_offset: u64,
-    mut heap_cursor: u64,
     desc_table: &mut [u8],
-    file: &FileHandle,
-    layout: &Arc<FileLayout>,
-    data_offset: u64,
-    tainted: &TaintFlag,
-) -> PyResult<u64> {
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
+    heap: &mut HeapWriter,
+) -> PyResult<()> {
     let blob = encode_table_column_slab(
         algo, slab, n_pixels, elem_size, rice_blocksize, gzip_level,
     )?;
-    let want_total =
-        heap_start_offset + heap_cursor + blob.len() as u64 - data_offset;
-    grow_file_to_at_least(file, layout, data_offset, want_total, tainted)?;
-    {
-        let mut g = lock_file(file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(heap_start_offset + heap_cursor))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&blob).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed table write: heap write failed at \
-                 tile {} col '{}': {}", tile_idx, col_name, e))
-        })?;
-    }
+    let offset = heap.write(&blob, "compressed table write")?;
     let desc_off = tile_idx * descriptor_row_width + col_idx * 16;
     let nelems_be = (blob.len() as i64).to_be_bytes();
-    let off_be = (heap_cursor as i64).to_be_bytes();
+    let off_be = (offset as i64).to_be_bytes();
     desc_table[desc_off..desc_off + 8].copy_from_slice(&nelems_be);
     desc_table[desc_off + 8..desc_off + 16].copy_from_slice(&off_be);
-    heap_cursor += blob.len() as u64;
-    Ok(heap_cursor)
+    Ok(())
 }
 
 // Build the per-tile per-column BE slab from `prep`'s native-order
@@ -431,14 +401,9 @@ pub(crate) fn build_and_encode_tile_col(
     rows_in_tile: usize,
     source_row_offset: usize,
     descriptor_row_width: usize,
-    heap_start_offset: u64,
-    heap_cursor: u64,
     desc_table: &mut [u8],
-    file: &FileHandle,
-    layout: &Arc<FileLayout>,
-    data_offset: u64,
-    tainted: &TaintFlag,
-) -> PyResult<u64> {
+    heap: &mut HeapWriter,
+) -> PyResult<()> {
     let src_bytes = prep.buf.as_slice();
     let mut slab = vec![0u8; rows_in_tile * prep.per_row_bytes];
     for r in 0..rows_in_tile {
@@ -456,9 +421,7 @@ pub(crate) fn build_and_encode_tile_col(
     encode_be_slab_to_heap_and_record(
         &slab, n_pixels, algo, prep.elem_size,
         prep.rice_blocksize, prep.gzip_level,
-        tile_idx, col_idx, &col.name, descriptor_row_width,
-        heap_start_offset, heap_cursor, desc_table,
-        file, layout, data_offset, tainted,
+        tile_idx, col_idx, descriptor_row_width, desc_table, heap,
     )
 }
 

@@ -4,12 +4,9 @@
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use std::io::{Seek, SeekFrom};
-use std::sync::Arc;
 
-use crate::common::{
-    grow_file_to_at_least, lock_file, write_data_fill,
-    FileHandle, FileLayout, TaintFlag,
-};
+use crate::common::{lock_file, parse_keyword};
+use crate::heap_writer::HeapWriter;
 use crate::zimage::compression_config::CompressionConfigKind;
 use crate::hdu::HDU;
 use crate::hdu_table::{
@@ -48,7 +45,6 @@ pub(crate) fn write_compressed_table_data<'py>(
     descriptor_row_width: usize,
     data_offset: u64,
 ) -> PyResult<()> {
-    use crate::hdu_image::round_up_to_block;
     use std::io::Write;
     use std::sync::atomic::Ordering;
 
@@ -135,27 +131,13 @@ pub(crate) fn write_compressed_table_data<'py>(
     // n_tiles * ncols * 16 bytes; typically a few KB) and written
     // at the end with one seek-back.
     let mut desc_table: Vec<u8> = vec![0u8; n_tiles * descriptor_row_width];
-    let heap_start_offset = data_offset
-        + (n_tiles as u64 * descriptor_row_width as u64);
-    let mut heap_cursor: u64 = 0;
-
-    // Grow the file extent so we have room for the descriptor table
-    // upfront.  The heap grows it further below.
-    let current_padded = round_up_to_block(
-        (n_tiles as u64) * (descriptor_row_width as u64));
-    {
-        // Allocate the initial descriptor space within this HDU.
-        let mut guard = lock_file(&super_.file)?;
-        let f = guard.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        let current_end = data_offset + current_padded;
-        let file_len = f.len()
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        if file_len < current_end {
-            f.set_len(current_end)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        }
-    }
+    let main_bytes = n_tiles as u64 * descriptor_row_width as u64;
+    // A second write starts the heap again from its first byte.
+    let old_pcount = parse_keyword(cards, "PCOUNT").unwrap_or(0).max(0) as u64;
+    let mut heap = HeapWriter::begin(
+        &super_.file, &super_.layout, &super_.tainted, data_offset,
+        main_bytes, old_pcount, main_bytes, 0, false,
+    )?;
 
     for tile_idx in 0..n_tiles {
         let tile_row_start = tile_idx * ztilelen;
@@ -169,10 +151,9 @@ pub(crate) fn write_compressed_table_data<'py>(
             if col.var_kind.is_some() {
                 // VLA dual-descriptor blob path.
                 let cfg = per_col_configs.and_then(|cs| cs.get(col_idx));
-                heap_cursor = encode_vla_column_tile(
-                    py, &ndarray, &super_.file, &super_.layout,
-                    &super_.tainted, data_offset, heap_start_offset,
-                    heap_cursor, col, &per_column_inputs[col_idx],
+                encode_vla_column_tile(
+                    py, &ndarray, &mut heap,
+                    col, &per_column_inputs[col_idx],
                     &vla_plans[col_idx], tile_row_start, rows_in_tile,
                     algorithms[col_idx],
                     cfg.map(rice_blocksize_of).unwrap_or(32),
@@ -186,23 +167,18 @@ pub(crate) fn write_compressed_table_data<'py>(
             // → record, all in the shared helper.
             let prep = preps[col_idx].as_ref()
                 .expect("preps[i] is Some for non-VLA columns");
-            heap_cursor = build_and_encode_tile_col(
+            build_and_encode_tile_col(
                 prep, col, algorithms[col_idx],
                 tile_idx, col_idx, rows_in_tile,
                 /* source_row_offset = */ tile_row_start,
-                descriptor_row_width, heap_start_offset, heap_cursor,
-                &mut desc_table, &super_.file, &super_.layout,
-                data_offset, &super_.tainted,
+                descriptor_row_width, &mut desc_table, &mut heap,
             )?;
         }
     }
 
-    let new_pcount = crate::hdu_table::pcount_after_write(cards, heap_cursor);
-    write_data_fill(
-        &super_.file, data_offset,
-        heap_start_offset - data_offset + new_pcount, 0,
-        &super_.tainted,
-    )?;
+    let new_pcount =
+        crate::hdu_table::pcount_after_write(cards, heap.cursor());
+    heap.finish(new_pcount)?;
 
     // Write the descriptor table at the start of the data section.
     {
@@ -270,10 +246,6 @@ pub(crate) fn set_zpcount_in_cards(new_cards: &mut Vec<String>, new_value: u64) 
     }
 }
 
-// `grow_file_to_at_least` lifted to `src/common.rs` so the ZIMAGE-side
-// and BINTABLE-VLA-side streaming repacks can share the same primitive.
-// All callers in this module now import from `crate::common`.
-
 // Encode one VLA column for one tile.  Per row in the tile: compress
 // the cell's BE bytes per ZCTYPn (with cfitsio's uncompressed
 // fallback when compression doesn't shrink the data); record the
@@ -283,9 +255,6 @@ pub(crate) fn set_zpcount_in_cards(new_cards: &mut Vec<String>, new_value: u64) 
 // write it to the heap, and fill the main-table 1QB descriptor for
 // this (tile, col).
 //
-// Returns the updated `heap_cursor` (one heap slot ahead of where
-// the last compressed cell bytes ended).
-//
 // Original descriptors use whatever P/Q kind the column's TFORMn
 // declares (so reads via Phase 4 see the original layout); the
 // compressed descriptors are always Q (16 bytes) per the cfitsio
@@ -294,12 +263,7 @@ pub(crate) fn set_zpcount_in_cards(new_cards: &mut Vec<String>, new_value: u64) 
 pub(crate) fn encode_vla_column_tile(
     py: Python<'_>,
     ndarray: &Bound<'_, PyAny>,
-    file: &FileHandle,
-    layout: &Arc<FileLayout>,
-    tainted: &TaintFlag,
-    data_offset: u64,
-    heap_start_offset: u64,
-    mut heap_cursor: u64,
+    heap: &mut HeapWriter,
     col: &Column,
     col_input: &Bound<'_, PyAny>,
     col_plans: &[VlaCellPlan],
@@ -312,10 +276,8 @@ pub(crate) fn encode_vla_column_tile(
     tile_idx: usize,
     col_idx: usize,
     descriptor_row_width: usize,
-) -> PyResult<u64> {
+) -> PyResult<()> {
     use crate::zimage::gzip::encode_gzip1;
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
 
     let inner_letter = col.tform_letter;
     let elem_size = bytes_per_element(inner_letter)
@@ -364,26 +326,7 @@ pub(crate) fn encode_vla_column_tile(
                 &compressed[..]
             };
             let plen = payload.len() as u64;
-            let want_total =
-                heap_start_offset + heap_cursor + plen - data_offset;
-            grow_file_to_at_least(
-                file, layout, data_offset, want_total, tainted)?;
-            {
-                let mut g = lock_file(file)?;
-                let f = g.as_mut()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.seek(SeekFrom::Start(heap_start_offset + heap_cursor))
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?;
-                f.write_all(payload).map_err(|e| {
-                    tainted.store(true, Ordering::Release);
-                    PyIOError::new_err(format!(
-                        "compressed VLA write: cell heap write failed at \
-                         tile {} col '{}' row {}: {}",
-                        tile_idx, col.name, disk_row, e))
-                })?;
-            }
-            let cvlastart = heap_cursor;
-            heap_cursor += plen;
+            let cvlastart = heap.write(payload, "compressed VLA write")?;
             (plen, cvlastart)
         };
 
@@ -416,24 +359,7 @@ pub(crate) fn encode_vla_column_tile(
     // regardless of ZCTYPn (Phase 4 read decompresses via raw gzip).
     let gzipped = encode_gzip1(&descriptor_blob, None)?;
 
-    let want_total =
-        heap_start_offset + heap_cursor + gzipped.len() as u64 - data_offset;
-    grow_file_to_at_least(file, layout, data_offset, want_total, tainted)?;
-    let blob_heap_offset = heap_cursor;
-    {
-        let mut g = lock_file(file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(heap_start_offset + heap_cursor))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&gzipped).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed VLA write: descriptor-blob heap write failed \
-                 at tile {} col '{}': {}", tile_idx, col.name, e))
-        })?;
-    }
-    heap_cursor += gzipped.len() as u64;
+    let blob_heap_offset = heap.write(&gzipped, "compressed VLA write")?;
 
     // Main-table descriptor for this (tile, col): the blob's size +
     // offset.  Two big-endian i64.
@@ -443,6 +369,6 @@ pub(crate) fn encode_vla_column_tile(
     desc_table[desc_off..desc_off + 8].copy_from_slice(&nelems_be);
     desc_table[desc_off + 8..desc_off + 16].copy_from_slice(&off_be);
 
-    Ok(heap_cursor)
+    Ok(())
 }
 

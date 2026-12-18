@@ -275,6 +275,11 @@ pub(crate) struct FileLayout {
     // this; see "Bytes after the last HDU" in
     // docs/internal/file-layout.md.
     pub(crate) trailing_bytes: AtomicBool,
+    // How many times the bytes after some offset were moved to change
+    // the size of a header or data section.  Each move costs as much as
+    // the file has bytes after that point, so tests use this to check
+    // that an operation doesn't move them piece by piece.
+    pub(crate) tail_moves: AtomicU64,
 }
 
 impl FileLayout {
@@ -282,6 +287,7 @@ impl FileLayout {
         Arc::new(FileLayout {
             hdus: Mutex::new(Vec::new()),
             trailing_bytes: AtomicBool::new(false),
+            tail_moves: AtomicU64::new(0),
         })
     }
 }
@@ -406,6 +412,7 @@ pub(crate) fn shift_file_tail_and_update_offsets(
         .map_err(|e| PyIOError::new_err(e.to_string()))?;
 
     if tail_len > 0 {
+        layout.tail_moves.fetch_add(1, Ordering::Relaxed);
         const CHUNK: u64 = 1 << 20;
         let mut buf = vec![0u8; CHUNK as usize];
         let mut remaining = tail_len;
@@ -509,10 +516,10 @@ fn zero_fill_range(
 // spaces for ASCII tables (`fill` = b' ').
 //
 // Call this at the end of any operation that moves the end of the data
-// and may have left something else behind it: shrinking leaves the old
-// data, and `grow_file_to_at_least` leaves a copy of the next HDU's
-// header.  Readers ignore those bytes, but fitsverify reports them as
-// an error.  The HDU must already have its final block-aligned extent.
+// and may have left something else behind it: shrinking, for one,
+// leaves the old data.  Readers ignore those bytes, but fitsverify
+// reports them as an error.  The HDU must already have its final
+// block-aligned extent.
 pub(crate) fn write_data_fill(
     file_handle: &FileHandle,
     data_offset: u64,
@@ -590,8 +597,7 @@ pub(crate) fn fill_range(
 // there.
 //
 // `old_data_bytes` must be the size the data section has in the file
-// now: the size the header gives (for tables, NAXIS1 * NAXIS2 + PCOUNT),
-// or more after `grow_file_to_at_least`.
+// now: the size the header gives (for tables, NAXIS1 * NAXIS2 + PCOUNT).
 //
 // Taint: failing to extend the file doesn't taint, because nothing has
 // changed yet.  Every other failure does.
@@ -662,77 +668,6 @@ pub(crate) fn grow_data_section(
     resize_data_section(
         file, layout, data_offset, old_data_bytes, new_data_bytes, tainted,
     )
-}
-
-// Grow an HDU's data section so it covers at least `min_bytes`
-// starting at `data_offset`, shifting any later HDUs forward to
-// make room.  Used by the streaming-repack slow path to allocate
-// a staging area past the current heap end without clobbering a
-// trailing HDU.
-//
-// The end-of-data target is `data_offset + round_up_to_block(min_bytes)`
-// so the new data section stays block-aligned.  Three cases:
-//
-//   1. `want_end <= effective_end`: already enough room (either
-//      in the file's padding/extension for a last HDU, or under
-//      the next HDU's start).  No-op.
-//   2. No next HDU (this is the last HDU on disk): plain
-//      `set_len(want_end)` extends the file.
-//   3. There is a next HDU and `want_end > next_hdu_start`:
-//      `shift_file_tail_and_update_offsets` moves the trailing
-//      HDUs forward by `want_end - next_hdu_start`, atomically
-//      updating their `HduOffsets` so previously-issued handles
-//      transparently see the post-shift layout.
-//
-// `effective_end` is bounded by `next_hdu_start.unwrap_or(file_len)`
-// — earlier attempts used just `file_len` and silently passed
-// writes that overlapped a trailing HDU whenever the growth fit
-// in the block-alignment padding.
-pub(crate) fn grow_file_to_at_least(
-    file: &FileHandle,
-    layout: &Arc<FileLayout>,
-    data_offset: u64,
-    min_bytes: u64,
-    tainted: &TaintFlag,
-) -> PyResult<()> {
-    let want_end = data_offset
-        + crate::hdu_image::round_up_to_block(min_bytes);
-    let next_hdu_start = {
-        let guard = layout.hdus.lock()
-            .map_err(|_| PyIOError::new_err("layout lock poisoned"))?;
-        guard.iter()
-            .map(|o| o.header_offset())
-            .filter(|&off| off > data_offset)
-            .min()
-    };
-    let file_len = {
-        let g = lock_file(file)?;
-        let f = g.as_ref()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.len()
-            .map_err(|e| PyIOError::new_err(e.to_string()))?
-    };
-    let effective_end = next_hdu_start.unwrap_or(file_len);
-    if want_end <= effective_end {
-        return Ok(());
-    }
-    let delta = want_end - effective_end;
-    if next_hdu_start.is_none() {
-        let mut g = lock_file(file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.set_len(want_end).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "grow_file_to_at_least: set_len({}) failed: {}",
-                want_end, e))
-        })?;
-    } else {
-        shift_file_tail_and_update_offsets(
-            file, layout, effective_end, delta, tainted,
-        )?;
-    }
-    Ok(())
 }
 
 // Chunked read-then-write copy of `length` bytes from `src_off` to
@@ -849,6 +784,7 @@ fn shift_file_tail_backward_and_update_offsets(
     let tail_len = original_len.saturating_sub(old_after_offset);
 
     if tail_len > 0 {
+        layout.tail_moves.fetch_add(1, Ordering::Relaxed);
         const CHUNK: u64 = 1 << 20;
         let mut buf = vec![0u8; CHUNK as usize];
         let mut moved: u64 = 0;

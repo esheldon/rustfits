@@ -1,15 +1,11 @@
-// Compressed-table append: merge-into-partial-last-tile (fixed + VLA),
-// heap relocation, and the existing-tile decode helper.
+// Compressed-table append: merge-into-partial-last-tile (fixed + VLA)
+// and the existing-tile decode helper.
 
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
 
-use crate::common::{
-    lock_file, parse_keyword,
-    FileHandle, FileLayout, TaintFlag,
-};
+use crate::common::{lock_file, parse_keyword, FileHandle};
 use crate::zimage::compression_config::CompressionConfigKind;
 use crate::hdu::HDU;
 use crate::hdu_table::{
@@ -22,9 +18,7 @@ use crate::zimage::CompressionAlgorithm;
 
 use super::hdu::ColumnTileCache;
 use super::read::{decompress_column_slab, gzip_decompress_bytes};
-use crate::common::{
-    grow_file_to_at_least, stream_copy_in_file, write_data_fill,
-};
+use crate::heap_writer::HeapWriter;
 use super::write::{encode_vla_column_tile, set_zpcount_in_cards};
 use super::write_setup::{
     ColPrep, build_and_encode_tile_col, encode_be_slab_to_heap_and_record,
@@ -117,12 +111,7 @@ pub(crate) fn read_vla_merge_old_blob(
 fn encode_vla_column_tile_with_merge(
     py: Python<'_>,
     ndarray: &Bound<'_, PyAny>,
-    file: &FileHandle,
-    layout: &Arc<FileLayout>,
-    tainted: &TaintFlag,
-    data_offset: u64,
-    heap_start_offset: u64,
-    mut heap_cursor: u64,
+    heap: &mut HeapWriter,
     col: &Column,
     col_input: &Bound<'_, PyAny>,
     col_plans: &[VlaCellPlan],
@@ -136,10 +125,8 @@ fn encode_vla_column_tile_with_merge(
     desc_table: &mut [u8],
     col_idx: usize,
     descriptor_row_width: usize,
-) -> PyResult<u64> {
+) -> PyResult<()> {
     use crate::zimage::gzip::encode_gzip1;
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
 
     let inner_letter = col.tform_letter;
     let elem_size = bytes_per_element(inner_letter).ok_or_else(|| {
@@ -156,11 +143,6 @@ fn encode_vla_column_tile_with_merge(
     let comp_desc_start = merged_rows * width_orig;
     let old_comp_desc_start =
         old_blob.rowspertile * old_blob.width_orig;
-
-    // Chunk buffer for the in-file copy of existing per-cell bytes.
-    // 1 MiB matches the rest of the file (~tight, peak-RSS-bounded).
-    let mut copy_buf: Vec<u8> = Vec::new();
-    let chunk_size: u64 = 1 << 20;
 
     // Existing rows: copy descriptors + per-cell compressed bytes.
     for r in 0..last_existing_tile_rows {
@@ -179,24 +161,11 @@ fn encode_vla_column_tile_with_merge(
         let new_cvlastart = if cvlalen == 0 {
             0u64
         } else {
-            let src_abs = heap_start_offset + cvlastart_old;
-            let dst_abs = heap_start_offset + heap_cursor;
-            // Source range [cvlastart_old, +cvlalen) lives in the
-            // old heap, which ends at current_pcount (relative to
-            // heap_start_offset).  heap_cursor starts at
-            // current_pcount and only grows, so dst is always past
-            // src — no overlap to worry about.
-            let want_total = (dst_abs + cvlalen) - data_offset;
-            grow_file_to_at_least(
-                file, layout, data_offset, want_total, tainted)?;
-            stream_copy_in_file(
-                file, src_abs, dst_abs, cvlalen, &mut copy_buf,
-                chunk_size, tainted,
+            // The cell is in the existing heap, and goes after it.
+            heap.copy_from_old_heap(
+                cvlastart_old, cvlalen,
                 "compressed VLA append: copy existing cell bytes",
-            )?;
-            let placed = heap_cursor;
-            heap_cursor += cvlalen;
-            placed
+            )?
         };
         let new_comp_off = comp_desc_start + r * 16;
         write_descriptor(
@@ -239,26 +208,7 @@ fn encode_vla_column_tile_with_merge(
                 &compressed[..]
             };
             let plen = payload.len() as u64;
-            let want_total = heap_start_offset + heap_cursor
-                + plen - data_offset;
-            grow_file_to_at_least(
-                file, layout, data_offset, want_total, tainted)?;
-            {
-                let mut g = lock_file(file)?;
-                let f = g.as_mut()
-                    .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-                f.seek(SeekFrom::Start(heap_start_offset + heap_cursor))
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?;
-                f.write_all(payload).map_err(|e| {
-                    tainted.store(true, Ordering::Release);
-                    PyIOError::new_err(format!(
-                        "compressed VLA append: merge-tile new-row cell \
-                         write failed at col '{}' new-row {}: {}",
-                        col.name, r, e))
-                })?;
-            }
-            let placed = heap_cursor;
-            heap_cursor += plen;
+            let placed = heap.write(payload, "compressed VLA append")?;
             (plen, placed)
         };
         let new_comp_off =
@@ -273,25 +223,7 @@ fn encode_vla_column_tile_with_merge(
     // GZIP_1 the new dual-descriptor blob, write to heap end,
     // record the main-table descriptor for this (tile, col).
     let gzipped = encode_gzip1(&new_blob, None)?;
-    let want_total = heap_start_offset + heap_cursor
-        + gzipped.len() as u64 - data_offset;
-    grow_file_to_at_least(file, layout, data_offset, want_total, tainted)?;
-    let blob_heap_offset = heap_cursor;
-    {
-        let mut g = lock_file(file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(heap_start_offset + heap_cursor))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&gzipped).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "compressed VLA append: merged dual-descriptor blob \
-                 write failed at tile {} col '{}': {}",
-                tile_idx, col.name, e))
-        })?;
-    }
-    heap_cursor += gzipped.len() as u64;
+    let blob_heap_offset = heap.write(&gzipped, "compressed VLA append")?;
 
     let desc_off = tile_idx * descriptor_row_width + col_idx * 16;
     let nelems_be = (gzipped.len() as i64).to_be_bytes();
@@ -299,7 +231,7 @@ fn encode_vla_column_tile_with_merge(
     desc_table[desc_off..desc_off + 8].copy_from_slice(&nelems_be);
     desc_table[desc_off + 8..desc_off + 16].copy_from_slice(&off_be);
 
-    Ok(heap_cursor)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -309,25 +241,24 @@ fn encode_vla_column_tile_with_merge(
 // Mechanics:
 //   1. Compute layout: how many rows merge into the existing partial
 //      last tile vs become fresh full tiles.
-//   2. Grow the descriptor table by `added_n_tiles *
-//      descriptor_row_width` bytes via a forward file-tail shift —
-//      this also shifts the existing heap forward by the same delta.
-//      Descriptor heap-offsets stay valid because they're heap-
-//      relative.
-//   3. Read the (now-larger) descriptor table into RAM so the merge
-//      branch can rewrite the last-tile slot and the new-tile
-//      branch can fill the just-freed slots.
-//   4. If merging: decode the existing last tile's per-column BE
+//   2. If merging: decode the existing last tile's per-column BE
 //      bytes (the Phase 2 read path with the final byteswap-to-
-//      native skipped), concatenate the first M new rows (via the
-//      shared per-cell transform), re-encode, append blobs to the
-//      heap end.  Old last-tile blobs become orphans.
-//   5. For remaining rows: encode as fresh tiles, write blobs to
-//      heap, fill the new descriptor rows.
-//   6. Write back the descriptor table.
-//   7. Update header: NAXIS2 (n_tiles), PCOUNT (heap size),
+//      native skipped).
+//   3. Read the descriptor table into RAM, with room for the rows of
+//      the new tiles.
+//   4. If merging: concatenate the first M new rows (via the shared
+//      per-cell transform), re-encode, add the blobs to the heap.
+//      Old last-tile blobs become orphans.
+//   5. For remaining rows: encode as fresh tiles, add the blobs to
+//      the heap, fill the new descriptor rows.
+//   6. `HeapWriter::finish`: grow the data section, move the existing
+//      heap forward behind the larger descriptor table (descriptor
+//      heap offsets stay valid, they are relative to the heap), and
+//      put the new blobs in place.  Up to here the HDU was only read.
+//   7. Write the descriptor table.
+//   8. Update header: NAXIS2 (n_tiles), PCOUNT (heap size),
 //      ZNAXIS2 (original nrows).
-//   8. Clear the tile cache — the last-tile entries are stale and
+//   9. Clear the tile cache — the last-tile entries are stale and
 //      it's cheaper to drop everything than to do per-entry
 //      invalidation.
 #[allow(clippy::too_many_arguments)]
@@ -481,45 +412,25 @@ pub(crate) fn append_compressed_table_data(
         }
     }
 
-    // Step 2: grow the data section to make room for the new
-    // descriptor rows + existing heap.  grow_file_to_at_least
-    // rounds to the next BLOCK_SIZE boundary and either set_len's
-    // the file (last HDU) or shifts later HDUs forward (non-last);
-    // either way the data section ends at a block boundary so
-    // subsequent HDU headers stay aligned.  Further heap growth
-    // during the encode loop is handled by additional
-    // grow_file_to_at_least calls, also block-aligned.
-    let delta_desc_bytes = (added_n_tiles as u64)
+    // Step 2: the new blobs go through a `HeapWriter`, after the
+    // existing heap (old last-tile blobs become orphans on merge).
+    // The main table grows by the new descriptor rows, which puts it
+    // over the start of the existing heap: the writer moves the heap
+    // out of the way when it finishes, and until then everything is
+    // read from where it is now.
+    let old_descs_bytes = (existing_n_tiles as u64)
         * (descriptor_row_width as u64);
     let new_descs_bytes = (new_n_tiles as u64)
         * (descriptor_row_width as u64);
-    let want_data_bytes = new_descs_bytes + current_pcount;
-    grow_file_to_at_least(
-        &super_.file, &super_.layout, data_offset,
-        want_data_bytes, &super_.tainted,
+    let mut heap = HeapWriter::begin(
+        &super_.file, &super_.layout, &super_.tainted, data_offset,
+        old_descs_bytes, current_pcount, new_descs_bytes, current_pcount,
+        false,
     )?;
 
-    // Step 2b: relocate the existing heap forward by
-    // delta_desc_bytes (within the file) so it sits right after
-    // the new (larger) descriptor table.  Descriptor heap-offsets
-    // are heap-relative so they stay valid through the move.
-    if delta_desc_bytes > 0 && current_pcount > 0 {
-        let old_heap_start = data_offset
-            + (existing_n_tiles as u64) * (descriptor_row_width as u64);
-        let new_heap_start_local = data_offset + new_descs_bytes;
-        relocate_region_forward_local(
-            &super_.file, old_heap_start, new_heap_start_local,
-            current_pcount, &super_.tainted,
-        )?;
-    }
-    let new_heap_start = data_offset + new_descs_bytes;
-
     // Step 3: read the existing descriptor table into RAM so we
-    // can modify the last-tile entries (merge case) and write new
-    // descriptor rows for the appended tiles.  After the shift
-    // above, the new descriptor table region is (existing_rows ||
-    // zero-shifted-stale-bytes); we overwrite the zero-shifted
-    // region with the new descriptors below.
+    // can modify the last-tile entries (merge case) and add
+    // descriptor rows for the appended tiles.
     let desc_table_size = new_n_tiles * descriptor_row_width;
     let mut desc_table = vec![0u8; desc_table_size];
     if existing_n_tiles > 0 {
@@ -535,10 +446,6 @@ pub(crate) fn append_compressed_table_data(
                 "append: read existing descriptor table failed: {}", e)))?;
     }
 
-    // Heap cursor starts at current PCOUNT — we append new blobs
-    // to the heap end (orphaning old last-tile blobs on merge).
-    let mut heap_cursor = current_pcount;
-
     // Step 4: merge into last tile if applicable.  Fixed cols
     // concatenate freshly-transformed new rows onto the decoded
     // existing slab, then re-encode.  VLA cols copy each existing
@@ -552,10 +459,9 @@ pub(crate) fn append_compressed_table_data(
         for (col_idx, col) in columns.iter().enumerate() {
             if col.var_kind.is_some() {
                 let cfg = per_col_configs.and_then(|cs| cs.get(col_idx));
-                heap_cursor = encode_vla_column_tile_with_merge(
-                    py, &ndarray, &super_.file, &super_.layout,
-                    &super_.tainted, data_offset, new_heap_start,
-                    heap_cursor, col, &per_column_inputs[col_idx],
+                encode_vla_column_tile_with_merge(
+                    py, &ndarray, &mut heap,
+                    col, &per_column_inputs[col_idx],
                     &vla_plans[col_idx], last_tile_idx,
                     last_existing_tile_rows, merge_rows,
                     vla_merge_blobs[col_idx].as_ref().expect(
@@ -582,12 +488,11 @@ pub(crate) fn append_compressed_table_data(
                 merged.extend_from_slice(&cell);
             }
             let n_pixels = merged_rows * prep.per_row_pixels;
-            heap_cursor = encode_be_slab_to_heap_and_record(
+            encode_be_slab_to_heap_and_record(
                 &merged, n_pixels, algorithms[col_idx],
                 prep.elem_size, prep.rice_blocksize, prep.gzip_level,
-                last_tile_idx, col_idx, &col.name, descriptor_row_width,
-                new_heap_start, heap_cursor, &mut desc_table,
-                &super_.file, &super_.layout, data_offset, &super_.tainted,
+                last_tile_idx, col_idx, descriptor_row_width,
+                &mut desc_table, &mut heap,
             )?;
         }
     }
@@ -608,10 +513,9 @@ pub(crate) fn append_compressed_table_data(
         for (col_idx, col) in columns.iter().enumerate() {
             if col.var_kind.is_some() {
                 let cfg = per_col_configs.and_then(|cs| cs.get(col_idx));
-                heap_cursor = encode_vla_column_tile(
-                    py, &ndarray, &super_.file, &super_.layout,
-                    &super_.tainted, data_offset, new_heap_start,
-                    heap_cursor, col, &per_column_inputs[col_idx],
+                encode_vla_column_tile(
+                    py, &ndarray, &mut heap,
+                    col, &per_column_inputs[col_idx],
                     &vla_plans[col_idx], tile_row_start_in_new,
                     rows_in_tile, algorithms[col_idx],
                     cfg.map(rice_blocksize_of).unwrap_or(32),
@@ -623,24 +527,22 @@ pub(crate) fn append_compressed_table_data(
             }
             let prep = preps[col_idx].as_ref()
                 .expect("non-VLA col has a ColPrep");
-            heap_cursor = build_and_encode_tile_col(
+            build_and_encode_tile_col(
                 prep, col, algorithms[col_idx],
                 tile_idx, col_idx, rows_in_tile,
                 /* source_row_offset = */ tile_row_start_in_new,
-                descriptor_row_width, new_heap_start, heap_cursor,
-                &mut desc_table, &super_.file, &super_.layout,
-                data_offset, &super_.tainted,
+                descriptor_row_width, &mut desc_table, &mut heap,
             )?;
         }
         new_input_row_cursor += rows_in_tile;
     }
 
-    write_data_fill(
-        &super_.file, data_offset, new_descs_bytes + heap_cursor, 0,
-        &super_.tainted,
-    )?;
+    // Everything is encoded.  Make room, move the existing heap behind
+    // the new descriptor rows and put the new blobs in place.
+    let heap_cursor = heap.cursor();
+    heap.finish(heap_cursor)?;
 
-    // Step 5: write the updated descriptor table.
+    // Write the updated descriptor table.
     {
         let mut g = lock_file(&super_.file)?;
         let f = g.as_mut()
@@ -658,7 +560,7 @@ pub(crate) fn append_compressed_table_data(
         })?;
     }
 
-    // Step 6: update header.  NAXIS2 = new_n_tiles, PCOUNT =
+    // Update header.  NAXIS2 = new_n_tiles, PCOUNT =
     // heap_cursor, ZNAXIS2 = new_nrows.  ZPCOUNT only matters
     // when any VLA col is present — it's the original
     // (uncompressed) heap size and funpack copies it onto the
@@ -681,7 +583,7 @@ pub(crate) fn append_compressed_table_data(
     )?;
     cards_guard.commit(new_cards);
 
-    // Step 7: invalidate the cache.  The merged tile's entries
+    // Invalidate the cache.  The merged tile's entries
     // are stale; cheapest correct option is a full clear (cache
     // re-warms on the next read).  For append without merge the
     // existing entries stay valid, but we clear anyway to keep
@@ -715,57 +617,6 @@ fn update_int_card_in_place(
 // the slab format we'd hand to encode_table_column_slab.  Mirrors
 // Phase 2's read path but stops before the byteswap-to-native that
 // convert_column_cell does.
-// Move `total` bytes WITHIN a file from `src_start` to `dst_start`,
-// where `dst_start > src_start` (forward move).  Back-to-front
-// chunked copy so the overlapping case is safe (later bytes read
-// before they're overwritten by the move of earlier ones).  No
-// layout offset updates — purely a within-file relocation, used by
-// append to slide the existing heap forward inside the (already
-// grown) data section to make room for new descriptor rows.
-fn relocate_region_forward_local(
-    file: &FileHandle,
-    src_start: u64,
-    dst_start: u64,
-    total: u64,
-    tainted: &TaintFlag,
-) -> PyResult<()> {
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
-    if total == 0 || src_start == dst_start {
-        return Ok(());
-    }
-    let chunk_size: u64 = 1 << 20;  // 1 MiB
-    let mut buf = vec![0u8; chunk_size as usize];
-    let mut remaining = total;
-    while remaining > 0 {
-        let n = remaining.min(chunk_size);
-        let src_off = src_start + remaining - n;
-        let dst_off = dst_start + remaining - n;
-        buf.resize(n as usize, 0);
-        let mut g = lock_file(file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(src_off))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.read_exact(&mut buf).map_err(|e| {
-            tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "append: heap relocate read failed: {}; \
-                 close + reopen", e))
-        })?;
-        f.seek(SeekFrom::Start(dst_off))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        if let Err(e) = f.write_all(&buf) {
-            tainted.store(true, Ordering::Release);
-            return Err(PyIOError::new_err(format!(
-                "append: heap relocate write failed: {}; \
-                 close + reopen", e)));
-        }
-        remaining -= n;
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_existing_tile_to_be_bytes(
     file: &FileHandle,

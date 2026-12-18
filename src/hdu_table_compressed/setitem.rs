@@ -22,7 +22,7 @@ use crate::zimage::CompressionAlgorithm;
 use super::append::decode_existing_tile_to_be_bytes;
 use super::hdu::ColumnTileCache;
 use super::read::{gzip_decompress_bytes};
-use crate::common::{grow_file_to_at_least, write_data_fill};
+use crate::heap_writer::HeapWriter;
 use super::write::set_zpcount_in_cards;
 use super::write_setup::{
     ColPrep, encode_be_slab_to_heap_and_record, encode_table_column_slab,
@@ -209,12 +209,15 @@ pub(crate) fn setitem_compressed_cols(
         })?;
     }
 
-    let heap_start_offset = ctx.data_offset
-        + (ctx.n_tiles as u64) * (ctx.descriptor_row_width as u64);
-    // Heap cursor starts at current PCOUNT — new blobs append to
-    // the heap end, orphaning the old blobs (their heap bytes stay
-    // until `repack()` reclaims them).
-    let mut heap_cursor = ctx.current_pcount;
+    // New blobs go after the existing heap, orphaning the old blobs
+    // (their heap bytes stay until `repack()` reclaims them).
+    let main_bytes =
+        (ctx.n_tiles as u64) * (ctx.descriptor_row_width as u64);
+    let mut heap = HeapWriter::begin(
+        &ctx.super_.file, &ctx.super_.layout, &ctx.super_.tainted,
+        ctx.data_offset, main_bytes, ctx.current_pcount, main_bytes,
+        ctx.current_pcount, false,
+    )?;
     // ZPCOUNT cursor: start from the current value parsed from the
     // header.  Each edited VLA cell appends a fresh original-heap
     // slot at `new_zpcount` (orphaning the cell's old original-heap
@@ -237,8 +240,8 @@ pub(crate) fn setitem_compressed_cols(
             if col.var_kind.is_some() {
                 let cfg = ctx.per_col_configs
                     .and_then(|cs| cs.get(col_idx));
-                heap_cursor = setitem_vla_column_tile(
-                    py, &ndarray, ctx, heap_start_offset, heap_cursor,
+                setitem_vla_column_tile(
+                    py, &ndarray, ctx, &mut heap,
                     tile_idx, col_idx, col, rows_in_tile, edits,
                     &per_column_inputs[sel_k],
                     ctx.algorithms[col_idx],
@@ -273,22 +276,17 @@ pub(crate) fn setitem_compressed_cols(
             }
             // Re-encode + append to heap + record new descriptor.
             let n_pixels = rows_in_tile * prep.per_row_pixels;
-            heap_cursor = encode_be_slab_to_heap_and_record(
+            encode_be_slab_to_heap_and_record(
                 &slab, n_pixels, ctx.algorithms[col_idx],
                 prep.elem_size, prep.rice_blocksize, prep.gzip_level,
-                tile_idx, col_idx, &col.name, ctx.descriptor_row_width,
-                heap_start_offset, heap_cursor, &mut desc_table,
-                &ctx.super_.file, &ctx.super_.layout, ctx.data_offset,
-                &ctx.super_.tainted,
+                tile_idx, col_idx, ctx.descriptor_row_width,
+                &mut desc_table, &mut heap,
             )?;
         }
     }
 
-    write_data_fill(
-        &ctx.super_.file, ctx.data_offset,
-        heap_start_offset - ctx.data_offset + heap_cursor, 0,
-        &ctx.super_.tainted,
-    )?;
+    let heap_cursor = heap.cursor();
+    heap.finish(heap_cursor)?;
 
     // Write the (modified) descriptor table back at data_offset.
     {
@@ -342,15 +340,13 @@ pub(crate) fn setitem_compressed_cols(
 // even when nelements changes per cell — the cell's old original-
 // heap slot becomes a phantom orphan that funpack never references.
 //
-// Returns the updated `heap_cursor` (one past the appended GZIP'd
-// dual-descriptor blob); `new_zpcount` is mutated in place.
+// `new_zpcount` is mutated in place.
 #[allow(clippy::too_many_arguments)]
 fn setitem_vla_column_tile(
     py: Python<'_>,
     ndarray: &Bound<'_, PyAny>,
     ctx: &SetItemCtx<'_>,
-    heap_start_offset: u64,
-    mut heap_cursor: u64,
+    heap: &mut HeapWriter,
     tile_idx: usize,
     col_idx: usize,
     col: &Column,
@@ -362,10 +358,8 @@ fn setitem_vla_column_tile(
     gzip_level: Option<u32>,
     desc_table: &mut [u8],
     new_zpcount: &mut u64,
-) -> PyResult<u64> {
+) -> PyResult<()> {
     use crate::zimage::gzip::encode_gzip1;
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
 
     let inner_letter = col.tform_letter;
     let elem_size = bytes_per_element(inner_letter).ok_or_else(|| {
@@ -395,7 +389,7 @@ fn setitem_vla_column_tile(
             let mut g = lock_file(&ctx.super_.file)?;
             let f = g.as_mut()
                 .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-            f.seek(SeekFrom::Start(heap_start_offset + blob_heap_offset))
+            f.seek(SeekFrom::Start(heap.old_heap_start() + blob_heap_offset))
                 .map_err(|e| PyIOError::new_err(e.to_string()))?;
             f.read_exact(&mut compressed).map_err(|e| {
                 PyIOError::new_err(format!(
@@ -439,28 +433,7 @@ fn setitem_vla_column_tile(
                 &compressed[..]
             };
             let plen = payload.len() as u64;
-            let want_total = heap_start_offset + heap_cursor + plen
-                - ctx.data_offset;
-            grow_file_to_at_least(
-                &ctx.super_.file, &ctx.super_.layout, ctx.data_offset,
-                want_total, &ctx.super_.tainted)?;
-            {
-                let mut g = lock_file(&ctx.super_.file)?;
-                let f = g.as_mut()
-                    .ok_or_else(|| PyIOError::new_err(
-                        "file is closed"))?;
-                f.seek(SeekFrom::Start(heap_start_offset + heap_cursor))
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?;
-                f.write_all(payload).map_err(|e| {
-                    ctx.super_.tainted.store(true, Ordering::Release);
-                    PyIOError::new_err(format!(
-                        "__setitem__: VLA cell heap write at tile {} \
-                         col '{}' input_row {}: {}; close + reopen",
-                        tile_idx, col.name, input_row, e))
-                })?;
-            }
-            let placed = heap_cursor;
-            heap_cursor += plen;
+            let placed = heap.write(payload, "__setitem__: VLA cell")?;
             (plen, placed)
         };
         // Compressed-side Q descriptor (always 16 bytes).
@@ -488,27 +461,8 @@ fn setitem_vla_column_tile(
 
     // 4. Re-GZIP the (modified) blob and append to the heap end.
     let gzipped = encode_gzip1(&blob, None)?;
-    let want_total = heap_start_offset + heap_cursor
-        + gzipped.len() as u64 - ctx.data_offset;
-    grow_file_to_at_least(
-        &ctx.super_.file, &ctx.super_.layout, ctx.data_offset,
-        want_total, &ctx.super_.tainted)?;
-    let blob_new_offset = heap_cursor;
-    {
-        let mut g = lock_file(&ctx.super_.file)?;
-        let f = g.as_mut()
-            .ok_or_else(|| PyIOError::new_err("file is closed"))?;
-        f.seek(SeekFrom::Start(heap_start_offset + heap_cursor))
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(&gzipped).map_err(|e| {
-            ctx.super_.tainted.store(true, Ordering::Release);
-            PyIOError::new_err(format!(
-                "__setitem__: VLA dual-descriptor blob write at \
-                 tile {} col '{}': {}; close + reopen",
-                tile_idx, col.name, e))
-        })?;
-    }
-    heap_cursor += gzipped.len() as u64;
+    let blob_new_offset =
+        heap.write(&gzipped, "__setitem__: VLA descriptor blob")?;
 
     // 5. Update the main-table descriptor for this (tile, col).
     desc_table[main_desc_off..main_desc_off + 8]
@@ -516,7 +470,7 @@ fn setitem_vla_column_tile(
     desc_table[main_desc_off + 8..main_desc_off + 16]
         .copy_from_slice(&(blob_new_offset as i64).to_be_bytes());
 
-    Ok(heap_cursor)
+    Ok(())
 }
 
 // Dispatcher helpers — small input-validation primitives shared

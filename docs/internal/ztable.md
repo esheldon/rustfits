@@ -5,6 +5,12 @@ Read this when working on `src/hdu_table_compressed/`.  The
 CLAUDE.md entry "Tile-compressed tables (ZTABLE)" carries the
 one-paragraph summary + a pointer here.*
 
+*How the heap grows changed in 2026-12: blobs go through `HeapWriter`
+(see "Working space" in `file-layout.md`).  The phase notes below still
+describe the earlier design where they mention
+`grow_file_to_at_least`, `relocate_region_forward_local` or staging
+after the heap.*
+
 
 ZTABLE is the BINTABLE counterpart of ZIMAGE: a normal BINTABLE
 shell carrying tile-compressed column data, with the original
@@ -410,9 +416,10 @@ per-column.  For each `(tile, col)`:
   3. Append the compressed blob to the heap at the running
      `heap_cursor`; record `(blob_len, heap_cursor)` in the
      descriptor table.
-  4. `grow_file_to_at_least` extends the data section in
-     block-aligned chunks as the heap grows; for non-last HDUs
-     this shifts later HDUs forward via the shared primitive.
+  4. The blob goes through a `HeapWriter`: straight to its place
+     if the HDU is the last one, otherwise to working space at the
+     end of the file, so that later HDUs move once, when the
+     write is done.
 
 After all tiles are encoded, the in-RAM descriptor table is
 written at `data_offset`, the trailing block is zero-padded, and

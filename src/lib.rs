@@ -17,6 +17,7 @@ mod cache;
 mod common;
 mod header;
 mod hdu;
+mod heap_writer;
 mod hdu_image;
 mod hdu_image_compressed;
 mod hdu_table;

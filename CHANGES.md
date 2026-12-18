@@ -2,7 +2,26 @@
 
 ## Unreleased
 
+### Performance
+
+- Appending to, writing or assigning to a compressed table that has
+  other HDUs after it no longer moves those HDUs once for every block
+  the table grows by.  They move once, when the operation is done.
+  Appending 400,000 rows in front of a 200 MB image took more than ten
+  minutes and now takes about a second.  `repack()` on a compressed
+  table with variable-length columns had the same problem.  Tables that
+  are the last HDU were not affected.
+
 ### Bug fixes
+
+- An append or assignment to a compressed table that failed partway
+  could ruin the file.  It happened when a value in a later row was
+  refused (a non-ASCII string, or a variable-length cell of the wrong
+  type) after earlier rows had been written.  A failed append left the
+  table unreadable; either left the file longer than its headers say,
+  so that HDUs after the table could not be found.  The new data now
+  goes to the end of the file first and the table is changed last, so
+  a failure leaves the file as it was.
 
 - `repack()` could silently corrupt variable-length cells or compressed
   tiles that take more than 1 MiB in the file.  It could happen after two

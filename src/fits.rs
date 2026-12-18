@@ -2358,6 +2358,16 @@ impl FITS {
         Ok(())
     }
 
+    /// Test-only hook: how many times the bytes after some point of
+    /// the file were moved to change the size of a header or data
+    /// section, since the file was opened.  Each move costs as much
+    /// as the file has bytes after that point.  Underscored to
+    /// signal "not a public API" — do not call from user code.
+    #[getter]
+    fn _tail_moves(&self) -> u64 {
+        self.layout.tail_moves.load(Ordering::Relaxed)
+    }
+
     /// Force pending writes to disk (``fsync(2)``).
     ///
     /// Optional durability for callers who must survive power loss
