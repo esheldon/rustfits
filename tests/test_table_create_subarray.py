@@ -7,7 +7,9 @@ Numpy structured-dtype fields can carry a subarray shape:
 These map to FITS BINTABLE columns with TFORM repeat = product of
 shape, and TDIM in FITS (FORTRAN, fastest-first) order = reversed
 numpy shape.  1-D shapes are fully described by the repeat count, so
-TDIM is omitted in that case (matches astropy convention).
+TDIM is omitted in that case (matches astropy convention).  The
+exception is shape (1,), which gets TDIM='(1)': a repeat of 1 with no
+TDIM is a scalar.
 
 Round-trip contract: numpy shape (3, 4) → TDIM=(4,3) on disk → numpy
 shape (3, 4) again on read.
@@ -53,6 +55,145 @@ def test_1d_subarray_no_tdim_card():
             got = fits[1].read()
             assert got["v"].shape == (3, 5)
             np.testing.assert_array_equal(got["v"], arr["v"])
+
+
+# -------------------- shape (1,) subarray (TDIM='(1)') --------------------
+
+
+def _length_one_data(dtstr, nrows=4):
+    """
+    A table with a scalar column and a shape-(1,) column of `dtstr`.
+    """
+    dt = np.dtype([("s", dtstr), ("v", dtstr, (1,))])
+    arr = np.zeros(nrows, dtype=dt)
+    vals = np.arange(1, nrows + 1) % 2 if dtstr == "?" else np.arange(nrows)
+    arr["s"] = vals
+    arr["v"][:, 0] = vals
+    return arr
+
+
+def _check_length_one(fits, arr, ext=1):
+    got = fits[ext].read()
+    assert got.dtype["s"].shape == ()
+    assert got.dtype["v"].shape == (1,)
+    assert got["v"].shape == (arr.size, 1)
+    np.testing.assert_equal(got["s"], arr["s"])
+    np.testing.assert_equal(got["v"], arr["v"])
+
+
+@pytest.mark.parametrize(
+    "dtstr", ["?", "u1", "i2", "u2", "i4", "i8", "f4", "f8", "c8", "c16"]
+)
+def test_length_one_subarray_round_trip(dtstr):
+    """
+    A field of shape (1,) is written with TDIM='(1)' so it reads back
+    with shape (1,) rather than as a scalar.  The scalar column next
+    to it gets no TDIM.
+    """
+    arr = _length_one_data(dtstr)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(fname, "w+") as fits:
+            fits.write_table(arr)
+            hdr = fits[1].header
+            assert "TDIM1" not in hdr
+            assert hdr["TDIM2"] == "(1)"
+            assert hdr["TFORM2"].lstrip("1") == hdr["TFORM1"].lstrip("1")
+            _check_length_one(fits, arr)
+
+        with rustfits.FITS(fname) as fits:
+            _check_length_one(fits, arr)
+
+
+def test_length_one_subarray_bit_column():
+    """
+    A shape-(1,) bool field stored as an X column keeps its shape.
+    """
+    arr = _length_one_data("?")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(fname, "w+") as fits:
+            fits.write_table(arr, bit_columns=True)
+            assert fits[1].header["TFORM2"] == "1X"
+            assert fits[1].header["TDIM2"] == "(1)"
+            _check_length_one(fits, arr)
+
+        with rustfits.FITS(fname) as fits:
+            _check_length_one(fits, arr)
+
+
+def test_length_one_subarray_compressed():
+    """
+    A shape-(1,) field keeps its shape in a compressed table.
+    """
+    arr = _length_one_data("i4", nrows=50)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(fname, "w+") as fits:
+            fits.write_table(arr, compress="GZIP_2")
+            _check_length_one(fits, arr)
+
+        with rustfits.FITS(fname) as fits:
+            _check_length_one(fits, arr)
+
+
+def test_length_one_subarray_append_setitem_insert():
+    """
+    Appending rows, assigning a column and inserting a column all
+    accept shape-(1,) cells.
+    """
+    arr = _length_one_data("i4")
+    more = _length_one_data("i4", nrows=3)
+    more["v"] += 100
+    expected = np.concatenate([arr, more])
+    new_v = expected["v"] * 2
+    extra = np.arange(expected.size, dtype="f8").reshape(-1, 1)
+
+    def check(fits):
+        _check_length_one(fits, expected)
+        got = fits[1].read()
+        assert got.dtype["w"].shape == (1,)
+        np.testing.assert_equal(got["w"], extra)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = os.path.join(tmpdir, "t.fits")
+        with rustfits.FITS(fname, "w+") as fits:
+            fits.write_table(arr)
+            fits[1].append(more)
+            _check_length_one(fits, expected)
+            fits[1]["v"] = new_v
+            expected["v"] = new_v
+            fits[1].insert_column("w", extra)
+            assert fits[1].header["TDIM3"] == "(1)"
+            check(fits)
+
+        with rustfits.FITS(fname) as fits:
+            check(fits)
+
+
+def test_length_one_subarray_matches_astropy():
+    """
+    astropy reads our shape-(1,) column with shape (1,), and we read
+    astropy's the same way.
+    """
+    fits_mod = pytest.importorskip("astropy.io.fits")
+    arr = _length_one_data("i4")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ours = os.path.join(tmpdir, "ours.fits")
+        theirs = os.path.join(tmpdir, "theirs.fits")
+        rustfits.write(ours, arr)
+        fits_mod.writeto(theirs, arr)
+
+        with fits_mod.open(ours) as hdul:
+            got = np.asarray(hdul[1].data)
+            assert got.dtype["v"].shape == (1,)
+            np.testing.assert_equal(got["v"], arr["v"])
+            assert hdul[1].header["TDIM2"] == "(1)"
+
+        with fits_mod.open(theirs) as hdul:
+            assert hdul[1].header["TDIM2"] == "(1)"
+        with rustfits.FITS(theirs) as fits:
+            _check_length_one(fits, arr)
 
 
 # -------------------- 2-D subarray (TDIM emitted) --------------------

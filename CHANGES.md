@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+### Bug fixes
+
+- Writing a table with a numeric or boolean field of shape `(1,)`
+  raised `ValueError` ("per-cell shape [1] does not match table column
+  expected shape []").  Such a column is now written with
+  `TDIM = '(1)'`, as astropy does, and reads back with shape `(1,)`.
+  String fields of shape `(1,)` already worked.  (#70)
+
 ## 0.2.0
 
 ### Performance

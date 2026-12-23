@@ -366,8 +366,11 @@ pub(crate) fn dtype_to_write_columns(
         //     np_shape) and is required whenever np_shape is
         //     non-empty, because TFORM='NA' alone is ambiguous
         //     between "one N-char string" and "N 1-char strings".
-        //   - Numeric / bool / complex: TDIM only for rank ≥ 2.  1-D
-        //     fields are fully described by the TFORM repeat.
+        //   - Numeric / bool / complex: TDIM for rank ≥ 2, and for
+        //     the 1-D shape (1,).  Other 1-D fields are fully described
+        //     by the TFORM repeat, but a repeat of 1 with no TDIM reads
+        //     back as a scalar, so (1,) needs TDIM='(1)' to round-trip
+        //     (astropy writes the same card).
         let tdim = match cls.chars_per_string {
             Some(chars) if !np_shape.is_empty() => {
                 let mut dims: Vec<String> =
@@ -376,7 +379,7 @@ pub(crate) fn dtype_to_write_columns(
                 dims.extend(np_shape.iter().rev().map(|d| d.to_string()));
                 Some(format!("({})", dims.join(",")))
             }
-            None if np_shape.len() >= 2 => {
+            None if np_shape.len() >= 2 || np_shape == [1] => {
                 let dims: Vec<String> = np_shape.iter().rev()
                     .map(|d| d.to_string()).collect();
                 Some(format!("({})", dims.join(",")))
