@@ -20,6 +20,7 @@ read (per CLAUDE.md convention).
 
 import os
 import tempfile
+import warnings
 
 import numpy as np
 import pytest
@@ -169,6 +170,50 @@ def test_length_one_subarray_append_setitem_insert():
 
         with rustfits.FITS(fname) as fits:
             check(fits)
+
+
+def test_length_one_subarray_issue_70_example():
+    """
+    The table from issue #70: string and integer columns, each as a
+    scalar, as `(type, 1)` and as `(type, (1,))`, through
+    `rustfits.write` / `rustfits.read`.  Each column reads back with
+    the shape numpy gave the input field (`(type, 1)` is a scalar in
+    numpy 1 and shape (1,) in numpy 2).
+    """
+    dt = [
+        ("S10", "S10"),
+        ("S10-1", "S10", 1),
+        ("S10-(1)", "S10", (1,)),
+        ("i4", "i4"),
+        ("i4-1", "i4", 1),
+        ("i4-(1)", "i4", (1,)),
+    ]
+    with warnings.catch_warnings():
+        # numpy 1 warns that (type, 1) will change meaning
+        warnings.simplefilter("ignore", FutureWarning)
+        arr = np.array([("1", "1", ["1"], 2, 2, [2])], dtype=dt)
+    assert arr.dtype["S10-(1)"].shape == (1,)
+    assert arr.dtype["i4-(1)"].shape == (1,)
+
+    def check(got):
+        assert got.dtype.names == arr.dtype.names
+        for name in arr.dtype.names:
+            assert got.dtype[name].shape == arr.dtype[name].shape, name
+            want = arr[name]
+            if want.dtype.kind == "S":
+                want = want.astype("U")
+            np.testing.assert_equal(got[name], want)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fname = os.path.join(tmpdir, "t.fits")
+        rustfits.write(fname, arr)
+        check(rustfits.read(fname))
+
+        with rustfits.FITS(fname, "r+") as fits:
+            fits.write_table(arr)
+            check(fits[2].read())
+        with rustfits.FITS(fname) as fits:
+            check(fits[2].read())
 
 
 def test_length_one_subarray_matches_astropy():
